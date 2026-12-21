@@ -1,0 +1,1 @@
+export { createProgramasMcp } from './programas';
