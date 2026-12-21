@@ -26,4 +26,3 @@ Sirve por si algún día se propone allí como PR. Eso solo se hace con el OK de
    - un README que explique cómo añadirlo a Claude Code.
 2. **Recortar `src/comun.ts`** a lo que de verdad se usa.
 3. **Skill `verify`** que arranque el servidor y le haga preguntas reales con un cliente MCP.
-4. `npm run datos` lee de GitHub. Hoy programas-electorales es privado, así que solo funciona pasándole una carpeta local. Javier decidirá si se hace público.
