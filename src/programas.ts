@@ -4,20 +4,32 @@
 // (data/programas/<elección>.json, que genera scripts/programas.ts): un programa no cambia después
 // de las elecciones.
 import { z } from 'zod';
-import { fold, READ_ONLY_LOCAL, run, server, SourceError } from './comun';
+import { fabrica, fold, READ_ONLY_LOCAL, run, servidorHttp, SourceError } from './comun.ts';
 
 const SOURCE =
-  'Fuente: programas-electorales (github.com/Jamarlli/programas-electorales): las candidaturas proclamadas en el BOE, los resultados del Ministerio del Interior y los programas que publicó cada partido, trabajados por Programas 29N (de dónde sale cada uno, en ver_partidos). El texto de los programas es de cada partido. La traducción al castellano de los que están en otra lengua es automática, de Programas 29N, y no tiene licencia propia. Titulares, clasificación y posturas son de Programas 29N, hechos con IA (CC BY 4.0).';
+  'Fuente: programas-electorales (github.com/Jamarlli/programas-electorales): las candidaturas proclamadas en el BOE, los resultados oficiales (de quién son los de cada elección, en el campo orden de ver_partidos) y los programas que publicó cada partido (de dónde sale cada uno, en ver_partidos). El texto de los programas es de cada partido. La traducción al castellano de los que están en otra lengua es automática y no tiene licencia propia. Titulares, clasificación y posturas están hechos con IA, los de 2026 por Programas 29N (CC BY 4.0).';
 
-/** Las elecciones con datos, de la más reciente a la más antigua. Cada una es un fichero de data/programas. */
+/**
+ * Las elecciones con datos, de la más reciente a la más antigua (la primera es la de por defecto).
+ * Cada una es un fichero de data/programas, con sus propios temas, preguntas e ids: no se mezclan.
+ */
 const ELECCIONES = [
   {
     id: 'generales-2026-11',
     nombre: 'Elecciones generales del 29 de noviembre de 2026',
     legislatura: 'XVI',
   },
+  {
+    id: 'generales-2023-07',
+    nombre: 'Elecciones generales del 23 de julio de 2023',
+    legislatura: 'XV',
+  },
 ] as const;
 type Eleccion = (typeof ELECCIONES)[number]['id'];
+const CON_DATOS = `Elecciones con datos: ${ELECCIONES.map((e) => `${e.id} (${e.nombre})`).join('; ')}.`;
+/** Para un error: en qué elección se ha buscado y cuáles hay. */
+const enCual = (d: Datos) =>
+  `Se ha buscado solo en ${d.eleccion.id}: cada elección tiene sus propios partidos, temas, preguntas e ids. ${CON_DATOS} Se elige con el parámetro eleccion.`;
 
 const s = z.string();
 const n = z.number();
@@ -39,12 +51,20 @@ const partido = {
       diputados: n.nullable(),
       senadores: n.nullable(),
       votos: n.nullable(),
-      // No lo publica con su nombre: lleva el programa porque lo dice el partido, otro o la prensa.
-      declarado: z.literal(true).optional(),
+      // No lo publica con su nombre: lleva el programa porque lo dice esta fuente (el partido, otro o la prensa).
+      declarado: s.optional(),
+      // Lleva el programa estatal de su partido sin que ninguna fuente lo diga: la nota que lo cuenta.
+      estatal: s.optional(),
+      // Una coalición con los programas de sus socios: cada uno es de su partido, no de ella.
+      programas_socios: z
+        .array(z.object({ partido: s, nombre: s, titulo: s, nota: s }))
+        .optional(),
       anexos: z.array(s),
+      // Cámara, circunscripción, votos y escaños de cada lista; votos null, si la fuente no los da.
+      listas: z.array(z.tuple([z.enum(['congreso', 'senado']), s, n.nullable(), n.nullable()])),
     }),
   ),
-  // Los demás partidos con que Interior suma sus resultados (su agrupación).
+  // Los demás partidos con que los resultados oficiales suman los suyos (su agrupación).
   familia: z.array(s),
 };
 const foto = z.object({
@@ -53,12 +73,16 @@ const foto = z.object({
     nombre: s,
     legislatura: s,
     fecha: s,
-    resultados: s,
-    escrutado: z.object({ congreso: n, senado: n }),
+    resultados: z.enum(['provisional', 'definitivo']),
+    // Sin ella, el Ministerio del Interior.
+    fuente_resultados: s.optional(),
+    // null: resultados definitivos, sin % escrutado.
+    escrutado: z.object({ congreso: n.nullable(), senado: n.nullable() }),
     fecha_datos: s,
     fecha_programas: s,
-    // La web de Programas 29N, donde cada extracto tiene su enlace.
-    web: s,
+    // La web con los programas (la de Programas 29N), donde cada extracto tiene su enlace, si la hay.
+    web: s.nullable(),
+    fuentes: z.array(z.object({ url: s, descripcion: s })),
   }),
   // Cada partido es un programa con las candidaturas del BOE que lo llevan, o una candidatura sin
   // programa; por escaños.
@@ -71,15 +95,20 @@ const foto = z.object({
           idioma: s,
           // De dónde sale («oficial (pp.es)», «copia en la Wayback Machine»…) y sus avisos.
           origen: s,
+          publicacion: s,
+          paginas: n.nullable(),
+          fecha_descarga: s.nullable(),
           url_pdf: s,
           url_origen: s,
-          url_web: s,
+          url_web: s.nullable(),
           avisos: z.array(s),
         }),
+        // Los partidos que nombra el BOE, si es una coalición con programa propio.
+        socios: z.array(s).optional(),
       }),
       z.object({
         ...partido,
-        sin_programa: z.object({ estado: s, nota: s }),
+        sin_programa: z.object({ estado: s, nota: s, fuente: s }),
         // Los partidos que nombra el BOE en una coalición sin programa.
         socios: z.array(s),
       }),
@@ -181,7 +210,7 @@ const cargados = new Map<Eleccion, Promise<Datos>>();
 function datos(id: Eleccion) {
   let p = cargados.get(id);
   if (!p) {
-    p = import(`../data/programas/${id}.json`).then(
+    p = import(`../data/programas/${id}.json`, { with: { type: 'json' } }).then(
       (m: { default: unknown }) => {
         const f = foto.parse(m.default);
         if (f.eleccion.id !== id)
@@ -222,7 +251,7 @@ function resuelvePartido(d: Datos, escrito: string): Partido {
   const [unico, ...otros] = candidatos;
   if (unico && !otros.length) return unico;
   throw new SourceError(
-    `${candidatos.length ? 'Hay varios partidos que casan' : 'No hay ningún partido que case'} con «${escrito}». Usa uno de estos ids: ${(candidatos.length ? candidatos : d.partidos).map((p) => `${p.id} (${p.corto})`).join(', ')}.`,
+    `${candidatos.length ? 'Hay varios partidos que casan' : 'No hay ningún partido que case'} con «${escrito}». Usa uno de estos ids: ${(candidatos.length ? candidatos : d.partidos).map((p) => `${p.id} (${p.corto})`).join(', ')}. ${enCual(d)}`,
   );
 }
 
@@ -232,9 +261,13 @@ function resuelvePartido(d: Datos, escrito: string): Partido {
  */
 function resuelvePartidos(d: Datos, escritos: string[] | undefined) {
   const ids = escritos && new Set(escritos.map((e) => resuelvePartido(d, e).id));
-  const pedidos = ids ? d.partidos.filter((p) => ids.has(p.id)) : d.partidos;
-  return { con: pedidos.filter(tienePrograma), sin: ids ? pedidos.filter(sinProgramaPropio) : [] };
+  const sin = ids ? d.partidos.filter((p) => ids.has(p.id)).filter(sinProgramaPropio) : [];
+  // Una coalición sin programa común trae los de sus socios, cada uno con su nombre.
+  for (const p of sin) for (const x of deSocios(p)) ids?.add(x.partido);
+  return { con: d.partidos.filter((p) => !ids || ids.has(p.id)).filter(tienePrograma), sin };
 }
+
+const deSocios = (p: Partido) => p.candidaturas.flatMap((c) => c.programas_socios ?? []);
 
 const sinPrograma = (sin: SinPrograma[]) =>
   sin.length
@@ -245,13 +278,15 @@ const sinPrograma = (sin: SinPrograma[]) =>
           estado: p.sin_programa.estado,
           nota: p.sin_programa.nota,
           socios: p.socios.length ? p.socios : undefined,
+          programas_socios: deSocios(p).length ? deSocios(p) : undefined,
         })),
-        nota: 'No hay programa suyo con texto. Que una coalición no lo tenga no quiere decir que use el de un socio: el de cada socio es suyo, no de la coalición.',
+        nota: 'No hay aquí programa suyo con texto; estado dice por qué («no-buscado» es que no se ha buscado, no que no lo tenga). Que una coalición no lo tenga no quiere decir que use el de un socio: el de cada socio es suyo, no de la coalición. Si lleva programas_socios, lo que sale aquí de esos partidos es de cada uno: no lo atribuyas a la coalición.',
       }
     : undefined;
 
 /** Por id o nombre exactos; si no, por un trozo del nombre: «Cultura» no es «Agricultura». */
 function resuelve<T extends { id: string }>(
+  d: Datos,
   opciones: T[],
   nombre: (x: T) => string,
   escrito: string,
@@ -267,12 +302,13 @@ function resuelve<T extends { id: string }>(
   throw new SourceError(
     candidatos.length
       ? `Casan con «${escrito}» ${candidatos.length} ${que}: ${candidatos.map((x) => `${x.id} (${nombre(x)})`).join(', ')}.`
-      : `No hay ${que} que casen con «${escrito}». Los ids están en indice_elecciones.`,
+      : `No hay ${que} que casen con «${escrito}». Los ids están en indice_elecciones. ${enCual(d)}`,
   );
 }
 
 const resuelveSubtema = (d: Datos, escrito: string) =>
   resuelve(
+    d,
     d.bloques.flatMap((b) => b.subtemas.map((st) => ({ ...st, bloque: b.nombre }))),
     (st) => st.nombre,
     escrito,
@@ -280,7 +316,7 @@ const resuelveSubtema = (d: Datos, escrito: string) =>
   );
 
 const resuelveEje = (d: Datos, escrito: string) =>
-  resuelve(d.ejes, (e) => e.pregunta, escrito, 'preguntas');
+  resuelve(d, d.ejes, (e) => e.pregunta, escrito, 'preguntas');
 
 const RECORTE = 120;
 function recorta(texto: string) {
@@ -290,14 +326,16 @@ function recorta(texto: string) {
     : { texto };
 }
 
-const urlPdf = (p: ConPrograma, pagina: number | null) =>
-  pagina === null ? p.programa.url_pdf : `${p.programa.url_pdf}#page=${pagina}`;
+// Un programa publicado solo como página web no tiene páginas que enlazar.
+const urlPdf = ({ programa: { url_pdf } }: ConPrograma, pagina: number | null) =>
+  pagina === null || !/\.pdf$/i.test(url_pdf) ? url_pdf : `${url_pdf}#page=${pagina}`;
 // En la web en el idioma del programa: la de castellano enseña la traducción.
-const urlWeb = (p: ConPrograma, id: string) => `${p.programa.url_web}#/e/${id}`;
+const urlWeb = (p: ConPrograma, id: string) =>
+  p.programa.url_web === null ? undefined : `${p.programa.url_web}#/e/${id}`;
 // Lo que hay que saber del programa antes de citarlo (copia antigua, PDF que ha cambiado…).
 const avisos = (p: ConPrograma) => (p.programa.avisos.length ? p.programa.avisos : undefined);
 
-/** Un extracto para el asistente: el texto del partido y, aparte, lo que pone Programas 29N. */
+/** Un extracto para el asistente: el texto del partido y, aparte, lo que se ha puesto con IA. */
 function ficha(d: Datos, e: Extracto, corto: boolean) {
   const p = exige(d.partido.get(e.partido), 'el partido', e.partido);
   const original = corto ? recorta(e.texto) : { texto: e.texto };
@@ -314,7 +352,11 @@ function ficha(d: Datos, e: Extracto, corto: boolean) {
     recortado: original.recortado || traducido?.recortado,
     url_pdf: urlPdf(p, e.pagina),
     url_web: urlWeb(p, e.id),
-    programas29n: { titular: e.titular, subtema: e.subtema },
+    clasificacion_ia: {
+      titular: e.titular,
+      subtema: e.subtema,
+      otros_subtemas: e.otros.length ? e.otros : undefined,
+    },
   };
 }
 
@@ -372,9 +414,30 @@ function porPartidos(d: Datos, partidos: ConPrograma[], aciertos: Extracto[]) {
   };
 }
 
+/** De quién son los resultados y si son definitivos. */
+function resultados({ eleccion: e }: Datos) {
+  if (e.resultados === 'definitivo') {
+    if (!e.fuente_resultados) throw new Error(`${e.id}: resultados definitivos sin decir de quién`);
+    return {
+      cuales: `los resultados definitivos de la ${e.fuente_resultados}`,
+      quien: `la ${e.fuente_resultados}`,
+    };
+  }
+  const { congreso, senado } = e.escrutado;
+  if (congreso === null || senado === null)
+    throw new Error(`${e.id}: resultados provisionales sin % escrutado`);
+  return {
+    cuales: `el escrutinio provisional del Ministerio del Interior: ${pct(congreso)} % en el Congreso y ${pct(senado)} % en el Senado`,
+    quien: 'Interior',
+  };
+}
+
 const orden = (d: Datos) =>
-  `Por escaños de esta elección: diputados, después senadores y después votos al Congreso. Las cifras de cada partido suman las de las candidaturas que llevan su programa (ver_partidos da las de cada una, con el escrutinio ${d.eleccion.resultados} del Ministerio del Interior: ${pct(d.eleccion.escrutado.congreso)} % en el Congreso y ${pct(d.eleccion.escrutado.senado)} % en el Senado). No son el total que da Interior para su agrupación, que puede juntar candidaturas con programas distintos (familia), y no cuentan las coaliciones sin programa en que va como socio (socios): el Senado de Progreso no suma al PSOE, ni EH Bildu-ERC a ERC. null es que ninguna candidatura con este programa se presenta a esa cámara, no que el partido no vaya en coalición. En el Senado no hay votos por candidatura. No es una valoración.`;
+  `Por escaños de esta elección: diputados, después senadores y después votos al Congreso. Las cifras de cada partido suman las de las candidaturas que llevan su programa (ver_partidos da las de cada una, con ${resultados(d).cuales}). No son el total que da ${resultados(d).quien} para su agrupación, que puede juntar candidaturas con programas distintos (familia), y no cuentan las coaliciones que van aparte y en que es socio (socios): lo que saca una coalición no se suma a ninguno de sus socios. null es que ninguna candidatura con este programa se presenta a esa cámara, no que el partido no vaya en coalición. En el Senado no hay votos por candidatura. No es una valoración.`;
 const pct = (x: number) => x.toLocaleString('es-ES');
+
+/** La elección de cada respuesta: con su id se piden los siguientes pasos. */
+const cual = (d: Datos) => ({ id: d.eleccion.id, nombre: d.eleccion.nombre });
 
 export async function indiceElecciones(id: Eleccion) {
   const d = await datos(id);
@@ -394,7 +457,7 @@ export async function indiceElecciones(id: Eleccion) {
       nombre: tienePrograma(p) ? undefined : p.nombre,
       sin_programa: tienePrograma(p) ? undefined : p.sin_programa.estado,
       // Una coalición con un partido dentro no siempre está en su familia: el BOE dice quién va.
-      socios: tienePrograma(p) || !p.socios.length ? undefined : p.socios,
+      socios: p.socios?.length ? p.socios : undefined,
       familia: p.familia.length ? p.familia : undefined,
     })),
     temas: d.bloques.map((b) => ({
@@ -414,12 +477,13 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
   const d = await datos(id);
   const ids = new Set(partidos.map((e) => resuelvePartido(d, e).id));
   return {
-    eleccion: d.eleccion.nombre,
+    eleccion: cual(d),
     orden: orden(d),
     partidos: d.partidos
       .filter((p) => ids.has(p.id))
       .map((p) => ({
         ...p,
+        candidaturas: p.candidaturas.map(({ listas: _, ...c }) => c),
         programa: tienePrograma(p)
           ? {
               ...p.programa,
@@ -429,6 +493,80 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
         familia: p.familia.length ? p.familia : undefined,
       })),
   };
+}
+
+/** Votos y escaños lista a lista: los de una circunscripción o los de unos partidos en todas. */
+export async function verResultados(
+  id: Eleccion,
+  circunscripcion: string | undefined,
+  partidos: string[] | undefined,
+  camara: 'congreso' | 'senado' | undefined,
+) {
+  const d = await datos(id);
+  if (circunscripcion === undefined && partidos === undefined)
+    throw new SourceError('Di una circunscripción, unos partidos o las dos cosas.');
+  const ids = partidos && new Set(partidos.map((e) => resuelvePartido(d, e).id));
+  const todas = d.partidos.flatMap((p) =>
+    p.candidaturas.flatMap((c) =>
+      c.listas.map(([cam, circ, votos, escanos]) => ({
+        partido: p.id,
+        candidatura: c.siglas ?? c.nombre,
+        camara: cam,
+        circunscripcion: circ,
+        votos,
+        escanos,
+      })),
+    ),
+  );
+  let elegidas: Set<string> | undefined;
+  if (circunscripcion !== undefined) {
+    const k = fold(circunscripcion);
+    const nombres = [...new Set(todas.map((l) => l.circunscripcion))];
+    const exactas = nombres.filter((x) => fold(x) === k);
+    elegidas = new Set(exactas.length ? exactas : nombres.filter((x) => fold(x).includes(k)));
+    if (!elegidas.size)
+      throw new SourceError(
+        `No hay ninguna circunscripción que case con «${circunscripcion}». Son: ${nombres.sort((a, b) => a.localeCompare(b, 'es')).join(', ')}. ${enCual(d)}`,
+      );
+  }
+  const listas = todas
+    .filter(
+      (l) =>
+        (!ids || ids.has(l.partido)) &&
+        (!elegidas || elegidas.has(l.circunscripcion)) &&
+        (!camara || l.camara === camara),
+    )
+    .sort((a, b) => (b.escanos ?? 0) - (a.escanos ?? 0) || (b.votos ?? 0) - (a.votos ?? 0));
+  const enUna = (cam: 'congreso' | 'senado') => {
+    const suyas = listas.filter((l) => l.camara === cam);
+    const donde = [...new Set(suyas.map((l) => l.circunscripcion))].sort((a, b) =>
+      a.localeCompare(b, 'es'),
+    );
+    return donde.length
+      ? donde.map((circ) => ({
+          circunscripcion: circ,
+          listas: suyas
+            .filter((l) => l.circunscripcion === circ)
+            .map(({ partido, candidatura, votos, escanos }) => ({
+              partido,
+              candidatura,
+              votos,
+              escanos,
+            })),
+        }))
+      : undefined;
+  };
+  const respuesta = {
+    eleccion: cual(d),
+    resultados: `Son ${resultados(d).cuales}. En cada circunscripción, por escaños y votos. votos null es que la fuente no los da (en el Senado se vota a personas y no hay votos por lista), no que no tuviera.`,
+    congreso: enUna('congreso'),
+    senado: enUna('senado'),
+  };
+  if (tamano(respuesta) > PRESUPUESTO)
+    throw new SourceError(
+      `Son ${listas.length} listas y no caben en una respuesta. Pide menos partidos, una sola cámara o una circunscripción.`,
+    );
+  return respuesta;
 }
 
 export async function queDice(
@@ -446,7 +584,7 @@ export async function queDice(
   const pedidos = resuelvePartidos(d, partidos);
   const r = porPartidos(d, pedidos.con, aciertos);
   return conCupo(porPartido, (cupo, aviso) => ({
-    eleccion: d.eleccion.nombre,
+    eleccion: cual(d),
     subtema: { id: st.id, nombre: st.nombre, bloque: st.bloque, incluye: st.incluye },
     por_partido: cupo,
     aviso,
@@ -484,7 +622,7 @@ export async function buscarProgramas(
     );
   const r = porPartidos(d, pedidos.con, aciertos);
   return conCupo(porPartido, (cupo, aviso) => ({
-    eleccion: d.eleccion.nombre,
+    eleccion: cual(d),
     total: r.con.reduce((t, g) => t + g.fichas.length, 0),
     por_partido: cupo,
     aviso,
@@ -534,7 +672,7 @@ export async function verChoque(
   const conPostura = new Set(posiciones.flatMap((pos) => pos.partidos.map((g) => g.partido)));
   const sin = pedidos.filter((p) => !conPostura.has(p.id)).map((p) => p.id);
   return conCupo(citas, (cupo, aviso) => ({
-    eleccion: d.eleccion.nombre,
+    eleccion: cual(d),
     pregunta: e.pregunta,
     citas_por_partido: cupo,
     aviso,
@@ -559,15 +697,15 @@ export async function verChoque(
 export async function verExtracto(id: Eleccion, extracto: string) {
   const d = await datos(id);
   const e = d.porId.get(extracto);
-  if (!e) throw new SourceError(`No hay extracto ${extracto} en ${d.eleccion.nombre}.`);
+  if (!e) throw new SourceError(`No hay extracto ${extracto}. ${enCual(d)}`);
   const posturas = d.choques
     .filter((c) => c.extracto.id === extracto)
     .map((c) => ({ pregunta: c.eje.pregunta, posicion: c.posicion.nombre }));
   return {
-    eleccion: d.eleccion.nombre,
+    eleccion: cual(d),
     ...ficha(d, e, false),
     avisos: avisos(exige(d.partido.get(e.partido), 'el partido', e.partido)),
-    posturas_programas29n: posturas.length ? posturas : undefined,
+    posturas_ia: posturas.length ? posturas : undefined,
   };
 }
 
@@ -581,7 +719,7 @@ export async function leerPrograma(
   const p = resuelvePartido(d, partido);
   if (!tienePrograma(p))
     throw new SourceError(
-      `${p.corto} no tiene programa con texto (${p.sin_programa.estado}). ${p.sin_programa.nota}`,
+      `${p.corto} no tiene programa con texto en estos datos de ${d.eleccion.id} (${p.sin_programa.estado}). ${p.sin_programa.nota}${deSocios(p).length ? ` Pide el de uno de sus socios: ${deSocios(p).map((x) => `${x.partido} (${x.nombre})`).join(', ')}.` : ''}`,
     );
   const todos = exige(d.porPartido.get(p.id), 'el partido', p.id);
   const inicio = desde ?? 1;
@@ -629,7 +767,7 @@ export async function leerPrograma(
     const ultimo = tramo.at(-1);
     if (!ultimo) throw new Error('Tramo vacío');
     return {
-      eleccion: d.eleccion.nombre,
+      eleccion: cual(d),
       partido: p.id,
       titulo: p.programa.titulo,
       fuente: p.programa.origen,
@@ -648,15 +786,17 @@ export async function leerPrograma(
 }
 
 const INSTRUCTIONS = `Programas electorales en España: lo que propone cada partido, con su texto literal y la página del PDF, ordenado por temas; las preguntas en que chocan («Dónde chocan»), y cada programa entero.
-- Elige elecciones con eleccion; por defecto, las más recientes. indice_elecciones da las elecciones con datos y, de la elegida, los partidos por escaños, los temas y subtemas y las preguntas.
-- Están todas las candidaturas proclamadas en el BOE, ninguna más. Cada partido es un programa con las candidaturas que lo llevan (el del PSOE lo llevan también el PSC, el PSdeG…); las que no tienen programa salen solas, con su estado. Las que se presentan con programas distintos van por separado, aunque Interior sume sus resultados (familia).
+- Elige elecciones con eleccion; por defecto, las más recientes (${ELECCIONES[0].id}). ${CON_DATOS} Cada elección tiene sus propios partidos, temas, preguntas e ids: el mismo id («psoe-0001») es otro texto en otra elección, así que pasa siempre eleccion si no es la de por defecto. Para comparar elecciones, pregunta en cada una por separado, y no des por iguales dos temas o dos preguntas porque se llamen igual. indice_elecciones da las elecciones con datos y, de la elegida, los partidos por escaños, los temas y subtemas y las preguntas.
+- Están todas las candidaturas proclamadas en el BOE, ninguna más. Cada partido es un programa con las candidaturas que lo llevan (el del PSOE lo llevan también el PSC, el PSdeG…); las que no tienen programa salen solas, con su estado. Las que se presentan con programas distintos van por separado, aunque los resultados oficiales las sumen (familia).
 - Dónde se presenta cada candidatura, de dónde sale su programa, sus avisos y los socios de una coalición: ver_partidos. Para «qué dice X en tal sitio», mira qué candidatura de X, de su familia o de una coalición con X entre sus socios (el BOE los da con otro nombre o en otra lengua: «FRONT AMPLI») se presenta allí y usa su programa, o di que no tiene. Si no la encuentras, di que no la ves en estos datos, no que X no se presenta.
-- Escaños y votos: lee orden. No cuentan las coaliciones sin programa en que el partido va como socio: búscalas por socios antes de decir cuántos sacó o si se presentó. null es que ninguna candidatura con ese programa va a esa cámara, no que falte el dato. declarado: la candidatura no publica programa con su nombre y lleva ese porque lo ha dicho ella, otro partido o la prensa; dilo así.
+- Escaños y votos: lee orden. No cuentan las coaliciones que van aparte y en que el partido es socio: búscalas por socios antes de decir cuántos sacó o si se presentó. null es que ninguna candidatura con ese programa va a esa cámara, no que falte el dato. declarado: la candidatura no publica programa con su nombre y lleva ese porque lo dice la fuente que va ahí (ella, otro partido o la prensa); dilo así. estatal: lleva el programa estatal de su partido porque no consta uno propio, pero ninguna fuente de la época dice que lo usara; dilo así, con su nota, y no lo des por declarado.
+- Votos y escaños por provincia o isla: ver_resultados.
+- Las que no tienen programa llevan un estado: «no-encontrado» es que se ha buscado y no aparece; «no-buscado», que todavía no se ha buscado y no se sabe si lo publicó. No digas de una «no-buscado» que no tiene programa.
 - Antes de citar, mira avisos: dicen si el texto es de una copia antigua o el PDF ha cambiado.
 - Para un tema: que_dice con un subtema. Para algo concreto: buscar_programas. Para comparar posturas: ver_choque. Para citar entero: ver_extracto. Para leer un programa de principio a fin: leer_programa, tramo a tramo con siguiente.
-- No atribuyas a una coalición sin programa el de uno de sus socios: di que no tiene y, si sirve, enseña el del socio como del socio.
-- Cita solo texto (o la cita de ver_choque), que es literal del partido; di el partido y la página y enlaza url_pdf o url_web. La cita de una postura puede diferir del texto en marcas de formato (*, _, comillas, espacios).
-- titular, subtema y las posturas son de Programas 29N, hechos con IA: orientan y pueden fallar. No los presentes como palabras del partido.
+- No atribuyas a una coalición sin programa el de uno de sus socios: di que no tiene y, si sirve, enseña el del socio como del socio. Con programas_socios, la coalición trae los programas de sus socios: di «EH Bildu propone…» o «ERC propone…», nunca «la coalición propone…», y si chocan, enseña las dos posturas.
+- Cita solo texto (o la cita de ver_choque), que es literal del partido; di el partido y la página y enlaza url_pdf (o url_web, si está). La cita de una postura puede diferir del texto en marcas de formato (*, _, comillas, espacios).
+- titular y subtema (clasificacion_ia) y las posturas están hechos con IA: orientan y pueden fallar. No los presentes como palabras del partido.
 - texto_es es una traducción automática revisada de los programas en catalán, valenciano o gallego: úsala para entender, pero cita el original.
 - Que un partido no salga en un subtema, en una búsqueda o en una pregunta no significa que esté en contra: su programa no lo dice así o no está clasificado ahí. Dilo.
 - Todos los partidos reciben el mismo cupo en cada respuesta; van por escaños, que no es una valoración. No recomiendes partidos.
@@ -664,10 +804,13 @@ const INSTRUCTIONS = `Programas electorales en España: lo que propone cada part
 ${SOURCE}`;
 
 const eleccion = z
-  .enum(ELECCIONES.map((e) => e.id))
+  .enum(
+    ELECCIONES.map((e) => e.id),
+    { error: `No hay datos de esa elección. ${CON_DATOS}` },
+  )
   .default(ELECCIONES[0].id)
   .describe(
-    `Elecciones: ${ELECCIONES.map((e) => `${e.id} (${e.nombre})`).join('; ')}. Por defecto, las más recientes.`,
+    `${CON_DATOS} Por defecto, las más recientes. Los temas, preguntas e ids de una no valen en otra.`,
   );
 const partidos = z
   .array(z.string().max(80))
@@ -687,155 +830,179 @@ const porPartido = z
     'Cuántos extractos como mucho de cada partido. Si no caben, se baja para todos por igual.',
   );
 
-export function createProgramasMcp() {
-  return server(
-    { name: 'reforma-digital-programas', title: 'Programas electorales' },
-    INSTRUCTIONS,
-    (s) => {
-      s.registerTool(
-        'indice_elecciones',
-        {
-          title: 'Índice de elecciones',
-          description:
-            'Las elecciones con datos y, de las elegidas, los partidos por escaños (con sus candidaturas, su programa o su estado y socios, y su familia), los temas y subtemas y las preguntas de «Dónde chocan».',
-          inputSchema: z.object({ eleccion }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ eleccion }) => run(SOURCE, () => indiceElecciones(eleccion)),
-      );
-      s.registerTool(
-        'ver_partidos',
-        {
-          title: 'Ver partidos',
-          description:
-            'De cada partido: sus candidaturas oficiales con dónde se presenta cada una y sus escaños, su programa (de dónde sale y sus avisos) o, si no lo tiene, su estado y los socios de la coalición.',
-          inputSchema: z.object({
-            partidos: z
-              .array(z.string().max(80))
-              .min(1)
-              .max(10)
-              .describe('Ids de indice_elecciones o nombres, como «PSC» o «Frente Amplio».'),
-            eleccion,
-          }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ partidos, eleccion }) => run(SOURCE, () => verPartidos(eleccion, partidos)),
-      );
-      s.registerTool(
-        'que_dice',
-        {
-          title: 'Qué dice cada partido',
-          description:
-            'Lo que dice cada partido de un subtema, como «Alquiler», en el orden de su programa y con el mismo cupo para todos.',
-          inputSchema: z.object({
-            subtema: z
-              .string()
-              .max(100)
-              .describe('Id de indice_elecciones, como «vivienda-alquiler», o su nombre.'),
-            partidos,
-            incluir_secundarios: z
-              .boolean()
-              .default(false)
-              .describe('Añade los extractos que tratan el subtema de pasada.'),
-            por_partido: porPartido,
-            eleccion,
-          }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ subtema, partidos, incluir_secundarios, por_partido, eleccion }) =>
-          run(SOURCE, () => queDice(eleccion, subtema, partidos, incluir_secundarios, por_partido)),
-      );
-      s.registerTool(
-        'buscar_programas',
-        {
-          title: 'Buscar en los programas',
-          description:
-            'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano.',
-          inputSchema: z.object({
-            q: z.string().max(200).describe('Las palabras, como «salario mínimo».'),
-            partidos,
-            subtema: z
-              .string()
-              .max(100)
-              .optional()
-              .describe(
-                'Solo en este subtema (id o nombre), contando también los extractos que lo tratan de pasada.',
-              ),
-            por_partido: porPartido,
-            eleccion,
-          }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ q, partidos, subtema, por_partido, eleccion }) =>
-          run(SOURCE, () => buscarProgramas(eleccion, q, partidos, subtema, por_partido)),
-      );
-      s.registerTool(
-        'ver_choque',
-        {
-          title: 'Dónde chocan',
-          description:
-            'Una pregunta de contraste, como «¿Qué hacer con el IRPF?», con la postura de cada partido y la cita de su programa que la justifica.',
-          inputSchema: z.object({
-            eje: z
-              .string()
-              .max(200)
-              .describe(
-                'Id de indice_elecciones, como «eje-irpf», o un trozo de la pregunta, como «IRPF».',
-              ),
-            partidos,
-            citas_por_partido: porPartido.describe(
-              'Cuántas citas como mucho de cada partido en cada postura.',
+/** Un servidor nuevo con todas las herramientas. */
+export const crearServidor = fabrica(
+  { name: 'reforma-digital-programas', title: 'Programas electorales' },
+  INSTRUCTIONS,
+  (s) => {
+    s.registerTool(
+      'indice_elecciones',
+      {
+        title: 'Índice de elecciones',
+        description:
+          'Las elecciones con datos y, de las elegidas, los partidos por escaños (con sus candidaturas, su programa o su estado y socios, y su familia), los temas y subtemas y las preguntas de «Dónde chocan».',
+        inputSchema: z.object({ eleccion }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ eleccion }) => run(SOURCE, () => indiceElecciones(eleccion)),
+    );
+    s.registerTool(
+      'ver_partidos',
+      {
+        title: 'Ver partidos',
+        description:
+          'De cada partido: sus candidaturas oficiales con dónde se presenta cada una y sus escaños, su programa (de dónde sale y sus avisos) o, si no lo tiene, su estado y los socios de la coalición.',
+        inputSchema: z.object({
+          partidos: z
+            .array(z.string().max(80))
+            .min(1)
+            .max(10)
+            .describe('Ids de indice_elecciones o nombres, como «PSC» o «Frente Amplio».'),
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ partidos, eleccion }) => run(SOURCE, () => verPartidos(eleccion, partidos)),
+    );
+    s.registerTool(
+      'ver_resultados',
+      {
+        title: 'Ver resultados',
+        description:
+          'Votos y escaños de cada lista: todas las de una provincia o isla, o las de unos partidos en todas.',
+        inputSchema: z.object({
+          circunscripcion: z
+            .string()
+            .max(80)
+            .optional()
+            .describe(
+              'Provincia, isla, Ceuta o Melilla. En el Senado, Canarias y Baleares votan por islas.',
             ),
-            eleccion,
-          }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ eje, partidos, citas_por_partido, eleccion }) =>
-          run(SOURCE, () => verChoque(eleccion, eje, partidos, citas_por_partido)),
-      );
-      s.registerTool(
-        'ver_extracto',
-        {
-          title: 'Ver un extracto',
-          description: 'Un extracto entero, con su sección, su página y las posturas que marca.',
-          inputSchema: z.object({ id: z.string().max(40).describe('Como «pp-0123».'), eleccion }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ id, eleccion }) => run(SOURCE, () => verExtracto(eleccion, id)),
-      );
-      s.registerTool(
-        'leer_programa',
-        {
-          title: 'Leer un programa',
-          description:
-            'Un programa entero tal cual, en su orden, por tramos. Sin desde, empieza por el principio y da también sus secciones.',
-          inputSchema: z.object({
-            partido: z
-              .string()
-              .max(80)
-              .describe('Id de indice_elecciones, como «pp», o su nombre.'),
-            desde: z
-              .number()
-              .int()
-              .min(1)
-              .optional()
-              .describe('Orden del primer extracto: el siguiente del tramo anterior.'),
-            palabras: z
-              .number()
-              .int()
-              .min(500)
-              .max(8000)
-              .default(3000)
-              .describe(
-                'Tamaño aproximado del tramo. Si no cabe en la respuesta, llega más corto.',
-              ),
-            eleccion,
-          }),
-          annotations: READ_ONLY_LOCAL,
-        },
-        ({ partido, desde, palabras, eleccion }) =>
-          run(SOURCE, () => leerPrograma(eleccion, partido, desde, palabras)),
-      );
-    },
-  );
-}
+          partidos,
+          camara: z.enum(['congreso', 'senado']).optional().describe('Sin ella, las dos.'),
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ circunscripcion, partidos, camara, eleccion }) =>
+        run(SOURCE, () => verResultados(eleccion, circunscripcion, partidos, camara)),
+    );
+    s.registerTool(
+      'que_dice',
+      {
+        title: 'Qué dice cada partido',
+        description:
+          'Lo que dice cada partido de un subtema, como «Alquiler», en el orden de su programa y con el mismo cupo para todos.',
+        inputSchema: z.object({
+          subtema: z
+            .string()
+            .max(100)
+            .describe('Id de indice_elecciones, como «vivienda-alquiler», o su nombre.'),
+          partidos,
+          incluir_secundarios: z
+            .boolean()
+            .default(false)
+            .describe('Añade los extractos que tratan el subtema de pasada.'),
+          por_partido: porPartido,
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ subtema, partidos, incluir_secundarios, por_partido, eleccion }) =>
+        run(SOURCE, () => queDice(eleccion, subtema, partidos, incluir_secundarios, por_partido)),
+    );
+    s.registerTool(
+      'buscar_programas',
+      {
+        title: 'Buscar en los programas',
+        description:
+          'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano.',
+        inputSchema: z.object({
+          q: z.string().max(200).describe('Las palabras, como «salario mínimo».'),
+          partidos,
+          subtema: z
+            .string()
+            .max(100)
+            .optional()
+            .describe(
+              'Solo en este subtema (id o nombre), contando también los extractos que lo tratan de pasada.',
+            ),
+          por_partido: porPartido,
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ q, partidos, subtema, por_partido, eleccion }) =>
+        run(SOURCE, () => buscarProgramas(eleccion, q, partidos, subtema, por_partido)),
+    );
+    s.registerTool(
+      'ver_choque',
+      {
+        title: 'Dónde chocan',
+        description:
+          'Una pregunta de contraste, como «¿Qué hacer con el IRPF?», con la postura de cada partido y la cita de su programa que la justifica.',
+        inputSchema: z.object({
+          eje: z
+            .string()
+            .max(200)
+            .describe(
+              'Id de indice_elecciones, como «eje-irpf», o un trozo de la pregunta, como «IRPF».',
+            ),
+          partidos,
+          citas_por_partido: porPartido.describe(
+            'Cuántas citas como mucho de cada partido en cada postura.',
+          ),
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ eje, partidos, citas_por_partido, eleccion }) =>
+        run(SOURCE, () => verChoque(eleccion, eje, partidos, citas_por_partido)),
+    );
+    s.registerTool(
+      'ver_extracto',
+      {
+        title: 'Ver un extracto',
+        description: 'Un extracto entero, con su sección, su página y las posturas que marca.',
+        inputSchema: z.object({ id: z.string().max(40).describe('Como «pp-0123».'), eleccion }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ id, eleccion }) => run(SOURCE, () => verExtracto(eleccion, id)),
+    );
+    s.registerTool(
+      'leer_programa',
+      {
+        title: 'Leer un programa',
+        description:
+          'Un programa entero tal cual, en su orden, por tramos. Sin desde, empieza por el principio y da también sus secciones.',
+        inputSchema: z.object({
+          partido: z
+            .string()
+            .max(80)
+            .describe('Id de indice_elecciones, como «pp», o su nombre.'),
+          desde: z
+            .number()
+            .int()
+            .min(1)
+            .optional()
+            .describe('Orden del primer extracto: el siguiente del tramo anterior.'),
+          palabras: z
+            .number()
+            .int()
+            .min(500)
+            .max(8000)
+            .default(3000)
+            .describe(
+              'Tamaño aproximado del tramo. Si no cabe en la respuesta, llega más corto.',
+            ),
+          eleccion,
+        }),
+        annotations: READ_ONLY_LOCAL,
+      },
+      ({ partido, desde, palabras, eleccion }) =>
+        run(SOURCE, () => leerPrograma(eleccion, partido, desde, palabras)),
+    );
+  },
+);
+
+export const createProgramasMcp = () => servidorHttp(crearServidor);

@@ -2,7 +2,7 @@
 
 Servidor MCP con los programas electorales: qué propone cada partido, con su texto literal y su página, ordenado por temas, las preguntas en las que chocan y cada programa entero, junto a las candidaturas oficiales que lo llevan.
 
-Sirve una foto de los datos que hay en `data/programas/<elección>.json`. La genera `npm run datos` a partir del repo hermano **programas-electorales** (github.com/Jamarlli/programas-electorales). Esa foto no se edita a mano: si hay que cambiar un dato, se cambia en programas-electorales y se vuelve a generar.
+Sirve una foto de los datos que hay en `data/programas/<elección>.json`. La genera `npm run datos <elección>`, en el commit que fija `scripts/programas.ts`, a partir del repo hermano **programas-electorales** (github.com/Jamarlli/programas-electorales). Esa foto no se edita a mano: si hay que cambiar un dato, se cambia en programas-electorales y se vuelve a generar.
 
 ## De dónde sale
 
@@ -20,9 +20,6 @@ Sirve por si algún día se propone allí como PR. Eso solo se hace con el OK de
 
 ## Pendiente, por orden
 
-1. **Que arranque solo.** Hoy `createProgramasMcp()` devuelve un manejador HTTP (`createMcpHandler`) y no hay nada que lo levante. Hace falta:
-   - un arranque por stdio para Claude Code;
-   - un servidor HTTP mínimo;
-   - un README que explique cómo añadirlo a Claude Code.
+1. **Servidor HTTP.** Por stdio ya funciona (README). Falta uno mínimo por HTTP para desplegarlo: `createProgramasMcp()` da el manejador.
 2. **Recortar `src/comun.ts`** a lo que de verdad se usa.
 3. **Skill `verify`** que arranque el servidor y le haga preguntas reales con un cliente MCP.

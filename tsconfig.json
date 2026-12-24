@@ -11,6 +11,8 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "noEmit": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "scripts/**/*.ts"]

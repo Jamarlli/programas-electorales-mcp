@@ -2,14 +2,15 @@
 // MCP, a partir del repositorio programas-electorales (una carpeta por elección): los programas no
 // cambian después de las elecciones, así que no se consultan en cada llamada.
 //
-//   pnpm --filter @reforma-digital/mcp datos:programas generales-2026-11
+//   npm run datos generales-2026-11
+//   npm run datos generales-2023-07 ../programas-electorales/generales-2023-07
 //
 // Sin carpeta, la lee de GitHub en el commit fijado; con una carpeta, de ahí (para probar datos
 // nuevos antes de publicarlos).
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const COMMIT = 'main';
+const COMMIT = 'eb89644868810e371b2840a0f53ac7fbb21ae817';
 const [eleccion, carpeta] = process.argv.slice(2);
 if (!eleccion) throw new Error('Uso: node programas.ts <elección> [carpeta de la elección]');
 
@@ -33,6 +34,8 @@ interface Programa {
   corto: string;
   idioma: string | null;
   publicacion: string;
+  paginas: number | null;
+  fecha_descarga: string | null;
   url_pdf: string | null;
   url_origen: string | null;
   url_web: string | null;
@@ -45,11 +48,24 @@ interface Candidatura {
   nombre: string;
   siglas: string | null;
   agrupacion_interior: { congreso: string | null; senado: string | null };
+  // Solo si los resultados son de la Junta Electoral Central: la formación con que suma sus votos.
+  agrupacion_jec?: string | null;
   socios_boe: string[];
-  programas: { programa: string; papel: 'base' | 'anexo'; relacion: 'propio' | 'declarado' }[];
-  sin_programa: { estado: string; nota: string } | null;
+  programas: {
+    programa: string;
+    papel: 'base' | 'anexo' | 'socio';
+    relacion: 'propio' | 'declarado' | 'estatal' | 'socio';
+    fuente: string;
+    nota?: string;
+  }[];
+  sin_programa: { estado: string; nota: string; fuente: string } | null;
   resultados: { diputados: number | null; votos_congreso: number | null; senadores: number | null };
-  listas: { camara: 'congreso' | 'senado'; circunscripcion: string }[];
+  listas: {
+    camara: 'congreso' | 'senado';
+    circunscripcion: string;
+    votos: number | null;
+    escanos: number | null;
+  }[];
 }
 
 const datosEleccion = await json('eleccion.json');
@@ -98,15 +114,40 @@ const donde = (c: Candidatura, camara: string) =>
     .map((l) => l.circunscripcion)
     .join(', ') || undefined;
 
+// Cómo lleva el programa una candidatura que no lo publica con su nombre: lo dice una fuente, o es el
+// estatal de su partido sin que ninguna lo diga.
+function vinculo(c: Candidatura) {
+  const base = c.programas.find((v) => v.papel === 'base');
+  if (!base || base.relacion === 'propio') return {};
+  if (base.relacion === 'declarado') return { declarado: base.fuente };
+  if (base.relacion !== 'estatal' || !base.nota)
+    throw new Error(`${c.id}: vínculo «${base.relacion}» desconocido o sin nota`);
+  return { estatal: base.nota };
+}
+
+// Los programas de los socios de una coalición: siguen siendo de cada uno, no de ella.
+function deSocios(c: Candidatura) {
+  const vinculos = c.programas.filter((v) => v.papel === 'socio');
+  if (!vinculos.length) return {};
+  return {
+    programas_socios: vinculos.map((v) => {
+      const p = programas.get(v.programa);
+      if (!p?.extractos || !v.nota)
+        throw new Error(`${c.id}: el programa del socio ${v.programa} no tiene texto o nota`);
+      return { partido: p.id, nombre: p.corto, titulo: p.titulo, nota: v.nota };
+    }),
+  };
+}
+
 const partidos = [...grupos].map(([id, cs]) => {
   const p = programas.get(id);
   if (p && !p.extractos) throw new Error(`${id}: el programa base no tiene texto`);
-  // Lo que el servidor exige como texto: si falta, que falle aquí y no al cargar la foto.
-  if (
-    p &&
-    [p.idioma, p.url_pdf, p.url_origen, p.url_web, p.origen].some((x) => typeof x !== 'string')
-  )
+  // Lo que el servidor exige como texto: si falta, que falle aquí y no al cargar la foto. La URL de la
+  // web, solo si esa elección tiene una web con los programas.
+  if (p && [p.idioma, p.url_pdf, p.url_origen, p.origen].some((x) => typeof x !== 'string'))
     throw new Error(`${id}: al programa le falta idioma, una URL u origen`);
+  if (p?.url_web && !datosEleccion.web)
+    throw new Error(`${id}: url_web no casa con la web de la elección`);
   const propia = cs.find((c) => c.id === id);
   if (!propia) throw new Error(`${id}: ninguna candidatura del BOE es la del programa`);
   if (!p && !propia.sin_programa) throw new Error(`${id}: sin programa y sin decir por qué`);
@@ -126,8 +167,10 @@ const partidos = [...grupos].map(([id, cs]) => {
       diputados: c.resultados.diputados,
       senadores: c.resultados.senadores,
       votos: c.resultados.votos_congreso,
-      declarado:
-        c.programas.some((v) => v.papel === 'base' && v.relacion === 'declarado') || undefined,
+      ...vinculo(c),
+      ...deSocios(c),
+      // Cámara, circunscripción, votos y escaños de cada lista.
+      listas: c.listas.map((l) => [l.camara, l.circunscripcion, l.votos, l.escanos]),
       anexos: c.programas
         .filter((v) => v.papel === 'anexo')
         .map((v) => {
@@ -141,19 +184,24 @@ const partidos = [...grupos].map(([id, cs]) => {
       titulo: p.titulo,
       idioma: p.idioma,
       origen: p.origen,
+      publicacion: PUBLICACION[p.publicacion],
+      paginas: p.paginas,
+      fecha_descarga: p.fecha_descarga,
       url_pdf: p.url_pdf,
       url_origen: p.url_origen,
       url_web: p.url_web,
       avisos: p.avisos,
     },
     sin_programa: p ? undefined : propia.sin_programa,
-    socios: p ? undefined : propia.socios_boe,
-    // Para «la familia» de Interior: las agrupaciones con que suma sus resultados.
-    agrupaciones: cs.flatMap((c) =>
-      Object.entries(c.agrupacion_interior)
+    // También los de una coalición con programa propio: sus escaños no están en los de sus socios.
+    socios: p && !propia.socios_boe.length ? undefined : propia.socios_boe,
+    // Para «la familia»: las agrupaciones con que Interior o la Junta Electoral suman sus resultados.
+    agrupaciones: cs.flatMap((c) => [
+      ...Object.entries(c.agrupacion_interior)
         .filter(([, a]) => a)
         .map(([camara, a]) => `${camara}:${a}`),
-    ),
+      ...(c.agrupacion_jec ? [`jec:${c.agrupacion_jec}`] : []),
+    ]),
   };
 });
 for (const p of programas.values())

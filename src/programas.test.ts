@@ -5,26 +5,52 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   buscarProgramas,
+  createProgramasMcp,
   indiceElecciones,
   leerPrograma,
   queDice,
   verChoque,
   verExtracto,
   verPartidos,
+  verResultados,
 } from './programas';
 
 const E = 'generales-2026-11';
-const foto = JSON.parse(
-  readFileSync(new URL(`../data/programas/${E}.json`, import.meta.url), 'utf8'),
-) as {
-  extractos: [string, string, number][];
-  choques: unknown[];
-  partidos: { candidaturas: { id: string; congreso?: string }[] }[];
-};
-const conPrograma = async () =>
-  (await indiceElecciones(E)).partidos.filter((p) => p.programa !== undefined);
+const E23 = 'generales-2023-07';
+type Eleccion = typeof E | typeof E23;
+const lee = (e: Eleccion) =>
+  JSON.parse(
+    readFileSync(new URL(`../data/programas/${e}.json`, import.meta.url), 'utf8'),
+  ) as {
+    extractos: [string, string, number][];
+    choques: unknown[];
+    partidos: { candidaturas: { id: string; congreso?: string }[] }[];
+  };
+const foto = lee(E);
+const conPrograma = async (e: Eleccion) =>
+  (await indiceElecciones(e)).partidos.filter((p) => p.programa !== undefined);
 
-// La misma normalización con la que Programas 29N valida que cada cita sea literal.
+/** Una llamada como la de un cliente MCP, con la validación de la entrada. */
+async function llama(herramienta: string, argumentos: Record<string, unknown>) {
+  const respuesta = await createProgramasMcp().fetch(
+    new Request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: herramienta, arguments: argumentos },
+      }),
+    }),
+  );
+  return respuesta.text();
+}
+
+// La misma normalización con la que se valida al exportar que cada cita sea literal.
 const plano = (t: string) =>
   t
     .replaceAll(/[*_]/g, '')
@@ -34,47 +60,51 @@ const plano = (t: string) =>
     .trim();
 
 describe('Programas electorales', () => {
-  // La foto pesa 7 MB: en vitest leerla y validarla pasa de los 5 s de una prueba, y con la máquina
+  // Cada foto pesa unos 7 MB: en vitest leerla y validarla pasa de los 5 s de una prueba, y con la máquina
   // cargada puede llegar a medio minuto.
-  beforeAll(() => indiceElecciones(E), 120_000);
+  beforeAll(async () => {
+    await indiceElecciones(E);
+    await indiceElecciones(E23);
+  }, 240_000);
 
-  it('quotes every stance literally from its extract', async () => {
-    const { choques } = await indiceElecciones(E);
-    const partidos = await conPrograma();
+  it.each([E, E23] as const)('quotes every stance literally from its extract (%s)', async (e) => {
+    const { choques } = await indiceElecciones(e);
+    const partidos = await conPrograma(e);
     let citas = 0;
     // Partido a partido, para que el presupuesto de la respuesta no deje ninguna cita fuera.
     for (const { id } of choques)
       for (const p of partidos) {
-        const { posiciones } = await verChoque(E, id, [p.id], 50);
+        const { posiciones } = await verChoque(e, id, [p.id], 50);
         for (const pos of posiciones)
           for (const g of pos.partidos) {
             expect(g.citas.length).toBe(g.total);
             for (const c of g.citas) {
-              const { texto } = await verExtracto(E, c.extracto);
+              const { texto } = await verExtracto(e, c.extracto);
               expect(plano(texto)).toContain(plano(c.texto));
               citas++;
             }
           }
       }
-    expect(citas).toBe(foto.choques.length);
+    expect(citas).toBe(lee(e).choques.length);
   }, 30_000);
 
-  it('reads every programme whole, once and in order', async () => {
-    for (const { id } of await conPrograma()) {
+  it.each([E, E23] as const)('reads every programme whole, once and in order (%s)', async (e) => {
+    const { extractos } = lee(e);
+    for (const { id } of await conPrograma(e)) {
       const ids: string[] = [];
       let desde: number | null | undefined;
       do {
-        const tramo = await leerPrograma(E, id, desde ?? undefined, 8000);
+        const tramo = await leerPrograma(e, id, desde ?? undefined, 8000);
         ids.push(...tramo.ids);
         desde = tramo.siguiente;
       } while (desde !== null);
-      const esperados = foto.extractos
+      const esperados = extractos
         .filter(([, partido]) => partido === id)
         .sort((a, b) => a[2] - b[2])
         .map(([x]) => x);
       expect(ids).toEqual(esperados);
     }
-    await expect(leerPrograma(E, 'pp', 99_999, 3000)).rejects.toThrow(/fuera/);
+    await expect(leerPrograma(e, 'pp', 99_999, 3000)).rejects.toThrow(/fuera/);
   }, 30_000);
 
   it('gives every party the same share and keeps answers small enough for the assistant', async () => {
@@ -131,14 +161,14 @@ describe('Programas electorales', () => {
     const r = await buscarProgramas(E, 'vivienda', ['erc', 'bng'], undefined, 50);
     const solo = r.partidos
       .flatMap((p) => p.extractos)
-      .filter((e) => !/vivienda/i.test(e.texto) && !/vivienda/i.test(e.programas29n.titular));
+      .filter((e) => !/vivienda/i.test(e.texto) && !/vivienda/i.test(e.clasificacion_ia.titular));
     expect(new Set(solo.map((e) => e.partido))).toEqual(new Set(['erc', 'bng']));
   });
 
   it('matches whole words from their start', async () => {
     const r = await buscarProgramas(E, 'iva', undefined, undefined, 50);
     for (const e of r.partidos.flatMap((p) => p.extractos)) {
-      const t = `${e.texto} ${e.texto_es ?? ''} ${e.programas29n.titular}`
+      const t = `${e.texto} ${e.texto_es ?? ''} ${e.clasificacion_ia.titular}`
         .normalize('NFD')
         .replaceAll(/\p{M}/gu, '');
       expect(t).toMatch(/(^|[^\p{L}\p{N}])iva/iu);
@@ -183,11 +213,11 @@ describe('Programas electorales', () => {
   });
 
   it('says a candidacy has no programme instead of lending it a partner’s', async () => {
-    const r = await queDice(E, 'vivienda-alquiler', ['pp', 'upn-pp'], false, 1);
+    const r = await queDice(E, 'vivienda-alquiler', ['pp', 'sdp-psoe-iu-ms'], false, 1);
     expect(r.partidos.map((p) => p.partido)).toEqual(['pp']);
-    expect(r.sin_programa?.partidos.map((p) => p.partido)).toEqual(['upn-pp']);
-    expect(r.sin_programa?.partidos[0]?.socios).toEqual(['UPN', 'PP']);
-    await expect(leerPrograma(E, 'upn-pp', undefined, 3000)).rejects.toThrow(/no tiene programa/);
+    expect(r.sin_programa?.partidos.map((p) => p.partido)).toEqual(['sdp-psoe-iu-ms']);
+    expect(r.sin_programa?.partidos[0]?.socios).toEqual(['PSOE', 'IU', 'MS']);
+    await expect(leerPrograma(E, 'sdp-psoe-iu-ms', undefined, 3000)).rejects.toThrow(/no tiene programa/);
     expect(
       (await queDice(E, 'vivienda-alquiler', undefined, false, 1)).sin_programa,
     ).toBeUndefined();
@@ -199,5 +229,174 @@ describe('Programas electorales', () => {
     // En la web en su idioma: la de castellano enseña la traducción.
     expect((await verExtracto(E, 'erc-0083')).url_web).toMatch(/\/ca\/#\/e\/erc-0083$/);
     await expect(verExtracto(E, 'pp-99999')).rejects.toThrow(/No hay extracto/);
+  });
+});
+
+describe('Generales de 2023', () => {
+  beforeAll(() => indiceElecciones(E23), 120_000);
+
+  it('gives the index with the definitive results of the Junta Electoral, not provisional ones', async () => {
+    const r = await indiceElecciones(E23);
+    expect(r.eleccion).toMatchObject({
+      id: E23,
+      resultados: 'definitivo',
+      escrutado: { congreso: null, senado: null },
+      web: null,
+    });
+    expect(r.orden).toMatch(/resultados definitivos de la Junta Electoral Central/);
+    expect(r.orden).not.toMatch(/provisional|Interior|null %/);
+    const suma = (k: 'diputados' | 'senadores') => r.partidos.reduce((t, p) => t + (p[k] ?? 0), 0);
+    expect([suma('diputados'), suma('senadores')]).toEqual([350, 208]);
+    expect(r.partidos.slice(0, 2).map((p) => p.id)).toEqual(['pp', 'psoe']);
+    // La Junta suma en Sumar las listas de otros programas.
+    expect(r.partidos.find((p) => p.id === 'sumar')?.familia).toContain('ecp');
+    expect(JSON.stringify(r, null, 2).length).toBeLessThanOrEqual(60_000);
+    expect((await indiceElecciones(E)).orden).toMatch(/escrutinio provisional del Ministerio/);
+  });
+
+  it('shows the PSdeG with the state programme, apart from the declared ones', async () => {
+    const [psoe] = (await verPartidos(E23, ['PSdeG-PSOE'])).partidos;
+    expect(psoe?.id).toBe('psoe');
+    const de = (id: string) => psoe?.candidaturas.find((c) => c.id === id);
+    expect(de('psdeg')).toMatchObject({ estatal: expect.stringMatching(/no consta uno propio/) });
+    expect(de('psdeg')?.declarado).toBeUndefined();
+    expect(de('psc')).toMatchObject({ declarado: expect.any(String) });
+    expect(de('psc')?.estatal).toBeUndefined();
+    // AHI lleva el manifiesto de CC, que firma: declarado, no propio.
+    const [cc] = (await verPartidos(E23, ['A.H.I.'])).partidos;
+    expect(cc?.id).toBe('cc');
+    expect(cc?.candidaturas.find((c) => c.id === 'ahi')).toMatchObject({ declarado: expect.any(String) });
+  });
+
+  it('answers a subtopic and a question with its own topics', async () => {
+    const { temas, choques } = await indiceElecciones(E23);
+    expect(temas.flatMap((t) => t.subtemas).map((st) => st.id)).toContain('viv-publica');
+    const r = await queDice(E23, 'viv-publica', ['pp', 'psoe'], false, 2);
+    expect(r.eleccion.id).toBe(E23);
+    expect(r.partidos.map((p) => p.partido)).toEqual(['pp', 'psoe']);
+    for (const e of r.partidos.flatMap((p) => p.extractos)) {
+      expect(e.url_pdf).toMatch(/#page=\d+$/);
+      // Sin web con los programas, no hay enlace: ni «null» ni el de otra elección.
+      expect(e.url_web).toBeUndefined();
+    }
+    const eje = choques.find((c) => c.id === 'eje-secretos-oficiales');
+    const c = await verChoque(E23, eje!.id, undefined, 5);
+    expect(c.pregunta).toBe(eje!.pregunta);
+    // Dos extractos de ERC con el mismo texto: cada uno conserva su marca.
+    const erc = c.posiciones.flatMap((p) => p.partidos).filter((p) => p.partido === 'erc');
+    expect(erc.flatMap((p) => p.citas.map((x) => x.extracto))).toEqual(
+      expect.arrayContaining(['erc-0079', 'erc-0170']),
+    );
+  });
+
+  it('gives a Catalan extract with its translation', async () => {
+    const e = await verExtracto(E23, 'erc-0079');
+    expect(e.texto).toMatch(/secrets oficials/);
+    expect(e.texto_es).toMatch(/secretos oficiales/);
+    expect(e.posturas_ia?.length).toBeGreaterThan(0);
+  });
+
+  it('does not say a party lacks a programme when nobody has looked for it', async () => {
+    const r = await queDice(E23, 'viv-alquiler', ['pacma'], false, 1);
+    expect(r.sin_programa?.partidos[0]).toMatchObject({ partido: 'pacma', estado: 'no-buscado' });
+    await expect(leerPrograma(E23, 'pacma', undefined, 3000)).rejects.toThrow(/no-buscado.*no se sabe/);
+  });
+});
+
+describe('Varias elecciones', () => {
+  it('uses the latest by default and the one asked for otherwise', async () => {
+    const { elecciones } = await indiceElecciones(E);
+    const fechas = elecciones.map((e) => e.id.slice(-7));
+    expect(fechas).toEqual([...fechas].sort().reverse());
+    expect(await llama('ver_extracto', { id: 'pp-0001' })).toContain(E);
+    const r = await llama('ver_extracto', { id: 'pp-0001', eleccion: E23 });
+    expect(r).toContain(E23);
+    expect(r).not.toContain(E);
+  }, 60_000);
+
+  it('says which elections there are when something is not in the one asked for', async () => {
+    for (const fallo of [
+      verExtracto(E23, 'fa-0001'),
+      verPartidos(E23, ['Frente Amplio']),
+      queDice(E23, 'no-existe', undefined, false, 1),
+      verChoque(E23, 'no-existe', undefined, 1),
+    ])
+      await expect(fallo).rejects.toThrow(
+        /solo en generales-2023-07.*generales-2026-11.*generales-2023-07/,
+      );
+    const r = await llama('indice_elecciones', { eleccion: 'generales-2019-11' });
+    expect(r).toMatch(/No hay datos de esa elección.*generales-2026-11.*generales-2023-07/);
+  });
+
+  it('keeps the same id of two elections apart', async () => {
+    const [a, b] = [await verExtracto(E, 'psoe-0100'), await verExtracto(E23, 'psoe-0100')];
+    expect(a.texto).not.toBe(b.texto);
+    expect([a.eleccion.id, b.eleccion.id]).toEqual([E, E23]);
+  });
+});
+
+describe('coaliciones con los programas de sus socios (2023)', () => {
+  const COALICION = 'eh-bildu-independentzia-ezkerretik';
+
+  it('trae las propuestas de los dos socios, cada una con su nombre', async () => {
+    const r = await queDice(E23, 'viv-alquiler', [COALICION], false, 1);
+    expect(r.partidos.map((p) => p.partido).sort()).toEqual(['bildu', 'erc']);
+    const [c] = r.sin_programa?.partidos ?? [];
+    expect(c?.partido).toBe(COALICION);
+    expect(c?.programas_socios?.map((p) => p.partido)).toEqual(['bildu', 'erc']);
+  });
+
+  it('cuenta sus escaños una sola vez, en la coalición', async () => {
+    const { partidos } = await indiceElecciones(E23);
+    const senadores = (id: string) => partidos.find((p) => p.id === id)?.senadores;
+    expect(senadores(COALICION)).toBe(4);
+    expect(senadores('bildu')).toBeNull();
+    expect(partidos.reduce((t, p) => t + (p.senadores ?? 0), 0)).toBe(208);
+    expect(partidos.reduce((t, p) => t + (p.diputados ?? 0), 0)).toBe(350);
+  });
+
+  it('para leerla entera, manda a los programas de los socios', async () => {
+    await expect(leerPrograma(E23, COALICION, undefined, 500)).rejects.toThrow(/bildu.*erc/);
+  });
+});
+
+describe.each([
+  [E, 350, 209],
+  [E23, 350, 208],
+] as const)('resultados lista a lista (%s)', (e, diputados, senadores) => {
+  const escanos = (cs: Awaited<ReturnType<typeof verResultados>>['congreso']) =>
+    (cs ?? []).flatMap((c) => c.listas).reduce((t, l) => t + (l.escanos ?? 0), 0);
+
+  it('reparte todos los escaños', async () => {
+    const { partidos } = await indiceElecciones(e);
+    let congreso = 0;
+    let senado = 0;
+    for (const { id } of partidos) {
+      const r = await verResultados(e, undefined, [id], undefined);
+      congreso += escanos(r.congreso);
+      senado += escanos(r.senado);
+    }
+    expect(congreso).toBe(diputados);
+    expect(senado).toBe(senadores);
+    await expect(
+      verResultados(e, undefined, partidos.map((p) => p.id), undefined),
+    ).rejects.toThrow(/no caben/);
+  });
+
+  it('da una isla en el Senado, sin inventar votos por lista', async () => {
+    const r = await verResultados(e, 'la gomera', undefined, undefined);
+    expect(r.congreso).toBeUndefined();
+    expect(r.senado?.[0]?.listas[0]).toMatchObject({ partido: 'asg', votos: null, escanos: 1 });
+  });
+
+  it('dice qué circunscripciones hay si no casa ninguna', async () => {
+    await expect(verResultados(e, 'Lisboa', undefined, undefined)).rejects.toThrow(/Zaragoza/);
+  });
+});
+
+describe('programas publicados solo como página web', () => {
+  it('no enlaza a una página de un PDF que no existe', async () => {
+    const r = await queDice(E, 'vivienda-okupacion-desahucios', ['upn-pp'], false, 1);
+    expect(r.partidos[0]?.extractos[0]?.url_pdf).toBe('https://upn-pp.es/');
   });
 });

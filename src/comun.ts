@@ -15,11 +15,10 @@ export const READ_ONLY_LOCAL = { ...READ_ONLY_EXTERNAL, openWorldHint: false } a
 
 /** Un fallo de la fuente que sí se puede contar al asistente (código y motivo). */
 export class SourceError extends Error {
-  constructor(
-    message: string,
-    readonly status?: number,
-  ) {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
     super(message);
+    this.status = status;
   }
 }
 
@@ -73,20 +72,21 @@ export async function run<T>(source: string, produce: () => Promise<T>) {
   }
 }
 
-export function server(
+/** Crea un servidor nuevo cada vez: lo piden tanto el manejador HTTP como el arranque por stdio. */
+export function fabrica(
   info: { name: string; title: string },
   instructions: string,
   register: (server: McpServer) => void,
 ) {
-  return createMcpHandler(
-    () => {
-      const s = new McpServer({ ...info, version: '0.1.0' }, { instructions });
-      register(s);
-      return s;
-    },
-    { responseMode: 'json' },
-  );
+  return () => {
+    const s = new McpServer({ ...info, version: '0.1.0' }, { instructions });
+    register(s);
+    return s;
+  };
 }
+
+export const servidorHttp = (crear: () => McpServer) =>
+  createMcpHandler(crear, { responseMode: 'json' });
 
 /** Sin tildes ni mayúsculas, para buscar «Malaga» o «cadiz». */
 export const fold = (text: string) =>

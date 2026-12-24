@@ -1,1 +1,1 @@
-export { createProgramasMcp } from './programas';
+export { crearServidor, createProgramasMcp } from './programas.ts';
