@@ -8,16 +8,26 @@ Servidor MCP de solo lectura con los datos de [programas-electorales](https://gi
 
 ## Instalarlo
 
-Con Node 22.18 o posterior:
+Se ejecuta en tu ordenador, sin cuenta ni clave. Con [Node](https://nodejs.org) 22.18 o posterior y git:
 
 ```sh
-git clone https://github.com/Jamarlli/programas-electorales-mcp
-cd programas-electorales-mcp
-npm install
-claude mcp add programas-electorales -- node "$PWD/src/stdio.ts"
+claude mcp add programas-electorales -- npx -y github:Jamarlli/programas-electorales-mcp
 ```
 
-En otro cliente que lance servidores por stdio, el comando es `node <ruta>/src/stdio.ts`.
+En otro cliente que lance servidores por stdio:
+
+```json
+{
+  "mcpServers": {
+    "programas-electorales": {
+      "command": "npx",
+      "args": ["-y", "github:Jamarlli/programas-electorales-mcp"]
+    }
+  }
+}
+```
+
+La primera vez tarda un poco más, porque baja los programas. Después no consulta nada en internet.
 
 ## Qué se le puede preguntar
 
@@ -37,9 +47,17 @@ Los titulares, los temas y las posturas están hechos con IA y pueden fallar. Lo
 ## Desarrollo
 
 ```sh
-npm test            # contra los datos reales
+npm install
+npm test                          # contra los datos reales
 npm run typecheck
+npm run -s pregunta que_dice '{"subtema":"alquiler"}'   # una llamada, como la de un asistente
 npm run datos generales-2023-07   # vuelve a bajar los datos de una elección
 ```
 
 Los datos de `data/programas/` no se editan a mano: salen de programas-electorales, en el commit que fija `scripts/programas.ts`.
+
+## Licencia
+
+- El código, [MIT](LICENSE). `src/comun.ts` viene de [reforma-digital](https://github.com/samuelcorsan/reforma-digital), también MIT.
+- **Los programas son de sus partidos** y no están bajo ninguna licencia de este repositorio. De dónde sale cada uno, y qué hacer si un partido no quiere que el suyo esté, en [programas-electorales](https://github.com/Jamarlli/programas-electorales#licencia).
+- Titulares, temas y posturas, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.es).

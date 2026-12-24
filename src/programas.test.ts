@@ -355,6 +355,12 @@ describe('coaliciones con los programas de sus socios (2023)', () => {
     expect(partidos.reduce((t, p) => t + (p.diputados ?? 0), 0)).toBe(350);
   });
 
+  it('desde cada socio se llega a la coalición y a lo que sacó', async () => {
+    const { partidos } = await verPartidos(E23, ['EH Bildu', 'ERC']);
+    for (const p of partidos)
+      expect(p.de_socio_en?.map((c) => [c.partido, c.senadores])).toContainEqual([COALICION, 4]);
+  });
+
   it('para leerla entera, manda a los programas de los socios', async () => {
     await expect(leerPrograma(E23, COALICION, undefined, 500)).rejects.toThrow(/bildu.*erc/);
   });

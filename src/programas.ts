@@ -267,6 +267,31 @@ function resuelvePartidos(d: Datos, escritos: string[] | undefined) {
   return { con: d.partidos.filter((p) => !ids || ids.has(p.id)).filter(tienePrograma), sin };
 }
 
+/** Las coaliciones con otro nombre en que va de socio: lo dicen el BOE o los programas que llevan. */
+function vaDeSocio(d: Datos, p: Partido) {
+  const suyos = new Set(
+    [p.id, p.corto, p.nombre, ...p.candidaturas.map((c) => c.siglas ?? c.nombre)].map(fold),
+  );
+  return d.partidos
+    .filter((q) => q !== p)
+    .flatMap((q) =>
+      q.candidaturas
+        .filter(
+          (c) =>
+            q.socios?.some((x) => suyos.has(fold(x))) ||
+            c.programas_socios?.some((x) => x.partido === p.id),
+        )
+        .map((c) => ({
+          partido: q.id,
+          candidatura: c.siglas ?? c.nombre,
+          congreso: c.congreso,
+          senado: c.senado,
+          diputados: c.diputados,
+          senadores: c.senadores,
+        })),
+    );
+}
+
 const deSocios = (p: Partido) => p.candidaturas.flatMap((c) => c.programas_socios ?? []);
 
 const sinPrograma = (sin: SinPrograma[]) =>
@@ -476,6 +501,10 @@ export async function indiceElecciones(id: Eleccion) {
 export async function verPartidos(id: Eleccion, partidos: string[]) {
   const d = await datos(id);
   const ids = new Set(partidos.map((e) => resuelvePartido(d, e).id));
+  const conSocias = (p: Partido) => {
+    const suyas = vaDeSocio(d, p);
+    return suyas.length ? suyas : undefined;
+  };
   return {
     eleccion: cual(d),
     orden: orden(d),
@@ -491,6 +520,7 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
             }
           : undefined,
         familia: p.familia.length ? p.familia : undefined,
+        de_socio_en: conSocias(p),
       })),
   };
 }
@@ -789,7 +819,7 @@ const INSTRUCTIONS = `Programas electorales en España: lo que propone cada part
 - Elige elecciones con eleccion; por defecto, las más recientes (${ELECCIONES[0].id}). ${CON_DATOS} Cada elección tiene sus propios partidos, temas, preguntas e ids: el mismo id («psoe-0001») es otro texto en otra elección, así que pasa siempre eleccion si no es la de por defecto. Para comparar elecciones, pregunta en cada una por separado, y no des por iguales dos temas o dos preguntas porque se llamen igual. indice_elecciones da las elecciones con datos y, de la elegida, los partidos por escaños, los temas y subtemas y las preguntas.
 - Están todas las candidaturas proclamadas en el BOE, ninguna más. Cada partido es un programa con las candidaturas que lo llevan (el del PSOE lo llevan también el PSC, el PSdeG…); las que no tienen programa salen solas, con su estado. Las que se presentan con programas distintos van por separado, aunque los resultados oficiales las sumen (familia).
 - Dónde se presenta cada candidatura, de dónde sale su programa, sus avisos y los socios de una coalición: ver_partidos. Para «qué dice X en tal sitio», mira qué candidatura de X, de su familia o de una coalición con X entre sus socios (el BOE los da con otro nombre o en otra lengua: «FRONT AMPLI») se presenta allí y usa su programa, o di que no tiene. Si no la encuentras, di que no la ves en estos datos, no que X no se presenta.
-- Escaños y votos: lee orden. No cuentan las coaliciones que van aparte y en que el partido es socio: búscalas por socios antes de decir cuántos sacó o si se presentó. null es que ninguna candidatura con ese programa va a esa cámara, no que falte el dato. declarado: la candidatura no publica programa con su nombre y lleva ese porque lo dice la fuente que va ahí (ella, otro partido o la prensa); dilo así. estatal: lleva el programa estatal de su partido porque no consta uno propio, pero ninguna fuente de la época dice que lo usara; dilo así, con su nota, y no lo des por declarado.
+- Escaños y votos: lee orden. No cuentan las coaliciones que van aparte y en que el partido es socio: están en de_socio_en de ver_partidos; míralas antes de decir cuántos sacó o si se presentó, y pídelas con ver_partidos para saber qué programa llevan. null es que ninguna candidatura con ese programa va a esa cámara, no que falte el dato. declarado: la candidatura no publica programa con su nombre y lleva ese porque lo dice la fuente que va ahí (ella, otro partido o la prensa); dilo así. estatal: lleva el programa estatal de su partido porque no consta uno propio, pero ninguna fuente de la época dice que lo usara; dilo así, con su nota, y no lo des por declarado.
 - Votos y escaños por provincia o isla: ver_resultados.
 - Las que no tienen programa llevan un estado: «no-encontrado» es que se ha buscado y no aparece; «no-buscado», que todavía no se ha buscado y no se sabe si lo publicó. No digas de una «no-buscado» que no tiene programa.
 - Antes de citar, mira avisos: dicen si el texto es de una copia antigua o el PDF ha cambiado.
@@ -832,7 +862,7 @@ const porPartido = z
 
 /** Un servidor nuevo con todas las herramientas. */
 export const crearServidor = fabrica(
-  { name: 'reforma-digital-programas', title: 'Programas electorales' },
+  { name: 'programas-electorales', title: 'Programas electorales' },
   INSTRUCTIONS,
   (s) => {
     s.registerTool(
@@ -851,7 +881,7 @@ export const crearServidor = fabrica(
       {
         title: 'Ver partidos',
         description:
-          'De cada partido: sus candidaturas oficiales con dónde se presenta cada una y sus escaños, su programa (de dónde sale y sus avisos) o, si no lo tiene, su estado y los socios de la coalición.',
+          'De cada partido: sus candidaturas oficiales con dónde se presenta cada una y sus escaños, su programa (de dónde sale y sus avisos) o, si no lo tiene, su estado y los socios de la coalición; y las coaliciones con otro nombre en que va de socio.',
         inputSchema: z.object({
           partidos: z
             .array(z.string().max(80))
@@ -916,7 +946,7 @@ export const crearServidor = fabrica(
       {
         title: 'Buscar en los programas',
         description:
-          'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano.',
+          'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano. No conoce siglas ni sinónimos: prueba también «SMI», o que_dice con el subtema.',
         inputSchema: z.object({
           q: z.string().max(200).describe('Las palabras, como «salario mínimo».'),
           partidos,

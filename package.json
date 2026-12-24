@@ -1,21 +1,40 @@
 {
   "name": "programas-electorales-mcp",
+  "version": "0.1.0",
+  "description": "Servidor MCP con los programas electorales españoles: qué propone cada partido, con su cita literal y su página.",
+  "license": "MIT",
   "private": true,
+  "repository": "github:Jamarlli/programas-electorales-mcp",
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "bin": {
+    "programas-electorales-mcp": "dist/stdio.js"
+  },
+  "files": [
+    "dist",
+    "data"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "start": "node src/stdio.ts",
+    "prepare": "tsc -p tsconfig.build.json",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json",
-    "datos": "node scripts/programas.ts"
+    "datos": "node scripts/programas.ts",
+    "pregunta": "node scripts/pregunta.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
-    "zod": "4.6.5"
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "26.5.0",
     "typescript": "7.0.2",
-    "vitest": "5.0.0"
+    "vitest": "5.1.2"
   }
 }
