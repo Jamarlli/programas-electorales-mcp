@@ -17,14 +17,19 @@ import {
 
 const E = 'generales-2026-11';
 const E23 = 'generales-2023-07';
-type Eleccion = typeof E | typeof E23;
+const E19 = 'generales-2019-11';
+type Eleccion = typeof E | typeof E23 | typeof E19;
 const lee = (e: Eleccion) =>
   JSON.parse(
     readFileSync(new URL(`../data/programas/${e}.json`, import.meta.url), 'utf8'),
   ) as {
     extractos: [string, string, number][];
     choques: unknown[];
-    partidos: { candidaturas: { id: string; congreso?: string }[] }[];
+    partidos: {
+      id: string;
+      otros_programas?: { id: string }[];
+      candidaturas: { id: string; congreso?: string }[];
+    }[];
   };
 const foto = lee(E);
 const conPrograma = async (e: Eleccion) =>
@@ -65,9 +70,10 @@ describe('Programas electorales', () => {
   beforeAll(async () => {
     await indiceElecciones(E);
     await indiceElecciones(E23);
+    await indiceElecciones(E19);
   }, 240_000);
 
-  it.each([E, E23] as const)('quotes every stance literally from its extract (%s)', async (e) => {
+  it.each([E, E23, E19] as const)('quotes every stance literally from its extract (%s)', async (e) => {
     const { choques } = await indiceElecciones(e);
     const partidos = await conPrograma(e);
     let citas = 0;
@@ -88,8 +94,8 @@ describe('Programas electorales', () => {
     expect(citas).toBe(lee(e).choques.length);
   }, 30_000);
 
-  it.each([E, E23] as const)('reads every programme whole, once and in order (%s)', async (e) => {
-    const { extractos } = lee(e);
+  it.each([E, E23, E19] as const)('reads every programme whole, once and in order (%s)', async (e) => {
+    const { extractos, partidos } = lee(e);
     for (const { id } of await conPrograma(e)) {
       const ids: string[] = [];
       let desde: number | null | undefined;
@@ -98,10 +104,14 @@ describe('Programas electorales', () => {
         ids.push(...tramo.ids);
         desde = tramo.siguiente;
       } while (desde !== null);
-      const esperados = extractos
-        .filter(([, partido]) => partido === id)
-        .sort((a, b) => a[2] - b[2])
-        .map(([x]) => x);
+      // El programa del partido y, detrás, los que lo completan.
+      const otros = partidos.find((p) => p.id === id)?.otros_programas ?? [];
+      const esperados = [id, ...otros.map((x) => x.id)].flatMap((programa) =>
+        extractos
+          .filter(([, x]) => x === programa)
+          .sort((a, b) => a[2] - b[2])
+          .map(([x]) => x),
+      );
       expect(ids).toEqual(esperados);
     }
     await expect(leerPrograma(e, 'pp', 99_999, 3000)).rejects.toThrow(/fuera/);
@@ -303,6 +313,50 @@ describe('Generales de 2023', () => {
   });
 });
 
+describe('Generales de noviembre de 2019', () => {
+  beforeAll(() => indiceElecciones(E19), 120_000);
+
+  it('gives the two documents of Vox as Vox, each with its own PDF', async () => {
+    const [vox] = (await verPartidos(E19, ['Vox'])).partidos;
+    expect(vox?.otros_programas).toHaveLength(1);
+    const economico = vox!.otros_programas![0]!;
+    expect(vox?.programa?.extractos).toBe(100);
+    const de = async (id: string) => verExtracto(E19, id);
+    const [medida, propuesta] = [await de('vox-0001'), await de('vox-economia-0025')];
+    expect([medida.partido, propuesta.partido]).toEqual(['vox', 'vox']);
+    expect(medida.documento).toBeUndefined();
+    expect(propuesta.documento).toBe(economico.titulo);
+    expect(propuesta.url_pdf.startsWith(economico.url_pdf)).toBe(true);
+    expect(medida.url_pdf.startsWith(vox!.programa!.url_pdf)).toBe(true);
+    // En una pregunta sale una sola vez, con las citas de los dos.
+    const c = await verChoque(E19, 'eje-modelo-pensiones', ['vox-economia'], 5);
+    expect(c.posiciones.flatMap((p) => p.partidos).every((p) => p.partido === 'vox')).toBe(true);
+  });
+
+  it('never mixes two documents in one stretch of a programme', async () => {
+    const primero = await leerPrograma(E19, 'vox', undefined, 8000);
+    const segundo = await leerPrograma(E19, 'vox', primero.siguiente ?? undefined, 8000);
+    expect(primero.total_extractos).toBe(174);
+    expect(new Set(primero.ids.map((x) => x.replace(/-\d+$/, '')))).toEqual(new Set(['vox']));
+    expect(segundo.url_pdf).not.toBe(primero.url_pdf);
+  });
+
+  it('takes a party by its short name before the candidacies that share it', async () => {
+    const id = async (escrito: string) =>
+      (await verPartidos(E19, [escrito])).partidos.map((p) => p.id);
+    expect(await id('Unidas Podemos')).toEqual(['up']);
+    expect(await id('Más País')).toEqual(['maspais']);
+    expect(await id('pcpc')).toEqual(['pcpc']);
+  });
+
+  it('warns that a programme is only a summary or comes from another election', async () => {
+    const { partidos } = await verPartidos(E19, ['Més Compromís', 'Más País']);
+    const avisos = (id: string) => partidos.find((p) => p.id === id)?.programa?.avisos.join(' ');
+    expect(avisos('compromis')).toMatch(/28 de abril/);
+    expect(avisos('maspais')).toMatch(/resumen/);
+  });
+});
+
 describe('Varias elecciones', () => {
   it('uses the latest by default and the one asked for otherwise', async () => {
     const { elecciones } = await indiceElecciones(E);
@@ -324,7 +378,7 @@ describe('Varias elecciones', () => {
       await expect(fallo).rejects.toThrow(
         /solo en generales-2023-07.*generales-2026-11.*generales-2023-07/,
       );
-    const r = await llama('indice_elecciones', { eleccion: 'generales-2019-11' });
+    const r = await llama('indice_elecciones', { eleccion: 'generales-1982-10' });
     expect(r).toMatch(/No hay datos de esa elección.*generales-2026-11.*generales-2023-07/);
   });
 
@@ -335,7 +389,7 @@ describe('Varias elecciones', () => {
   });
 });
 
-describe('coaliciones con los programas de sus socios (2023)', () => {
+describe('coaliciones con los programas de sus socios', () => {
   const COALICION = 'eh-bildu-independentzia-ezkerretik';
 
   it('trae las propuestas de los dos socios, cada una con su nombre', async () => {
@@ -344,6 +398,12 @@ describe('coaliciones con los programas de sus socios (2023)', () => {
     const [c] = r.sin_programa?.partidos ?? [];
     expect(c?.partido).toBe(COALICION);
     expect(c?.programas_socios?.map((p) => p.partido)).toEqual(['bildu', 'erc']);
+  });
+
+  it('también en 2026, sin atribuirle a la coalición el de ninguno', async () => {
+    const r = await queDice(E, 'vivienda-alquiler', ['eh-bildu-erc'], false, 1);
+    expect(r.partidos.map((p) => p.partido).sort()).toEqual(['bildu', 'erc']);
+    expect(r.sin_programa?.partidos.map((p) => p.partido)).toEqual(['eh-bildu-erc']);
   });
 
   it('cuenta sus escaños una sola vez, en la coalición', async () => {
@@ -369,6 +429,7 @@ describe('coaliciones con los programas de sus socios (2023)', () => {
 describe.each([
   [E, 350, 209],
   [E23, 350, 208],
+  [E19, 350, 208],
 ] as const)('resultados lista a lista (%s)', (e, diputados, senadores) => {
   const escanos = (cs: Awaited<ReturnType<typeof verResultados>>['congreso']) =>
     (cs ?? []).flatMap((c) => c.listas).reduce((t, l) => t + (l.escanos ?? 0), 0);

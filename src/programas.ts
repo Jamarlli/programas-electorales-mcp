@@ -24,6 +24,11 @@ const ELECCIONES = [
     nombre: 'Elecciones generales del 23 de julio de 2023',
     legislatura: 'XV',
   },
+  {
+    id: 'generales-2019-11',
+    nombre: 'Elecciones generales del 10 de noviembre de 2019',
+    legislatura: 'XIV',
+  },
 ] as const;
 type Eleccion = (typeof ELECCIONES)[number]['id'];
 const CON_DATOS = `Elecciones con datos: ${ELECCIONES.map((e) => `${e.id} (${e.nombre})`).join('; ')}.`;
@@ -67,6 +72,19 @@ const partido = {
   // Los demás partidos con que los resultados oficiales suman los suyos (su agrupación).
   familia: z.array(s),
 };
+const documento = {
+  titulo: s,
+  idioma: s,
+  // De dónde sale («oficial (pp.es)», «copia en la Wayback Machine»…) y sus avisos.
+  origen: s,
+  publicacion: s,
+  paginas: n.nullable(),
+  fecha_descarga: s.nullable(),
+  url_pdf: s,
+  url_origen: s,
+  url_web: s.nullable(),
+  avisos: z.array(s),
+};
 const foto = z.object({
   eleccion: z.object({
     id: s,
@@ -90,19 +108,9 @@ const foto = z.object({
     z.union([
       z.object({
         ...partido,
-        programa: z.object({
-          titulo: s,
-          idioma: s,
-          // De dónde sale («oficial (pp.es)», «copia en la Wayback Machine»…) y sus avisos.
-          origen: s,
-          publicacion: s,
-          paginas: n.nullable(),
-          fecha_descarga: s.nullable(),
-          url_pdf: s,
-          url_origen: s,
-          url_web: s.nullable(),
-          avisos: z.array(s),
-        }),
+        programa: z.object(documento),
+        // Otros documentos suyos que lo completan, como el programa económico de Vox en 2019.
+        otros_programas: z.array(z.object({ id: s, ...documento })).optional(),
         // Los partidos que nombra el BOE, si es una coalición con programa propio.
         socios: z.array(s).optional(),
       }),
@@ -126,7 +134,7 @@ const foto = z.object({
     }),
   ),
   rutas: z.array(z.array(s)),
-  // Id, partido, orden en su programa, número de medida, ruta (índice en `rutas`), página del PDF,
+  // Id, programa (el id del partido o el de uno de sus otros_programas), orden en él, número de medida, ruta (índice en `rutas`), página del PDF,
   // palabras, texto literal, traducción al castellano, titular, subtema y otros subtemas.
   extractos: z.array(
     z.tuple([s, s, n, s.nullable(), n, n.nullable(), n, s, s.nullable(), s, s, z.array(s)]),
@@ -147,14 +155,21 @@ function exige<V>(v: V | undefined, que: string, clave: string | number): V {
   return v;
 }
 
+/** Los programas de un partido: el suyo y, si los hay, los que lo completan. */
+const suyos = (p: ConPrograma) => [{ id: p.id, ...p.programa }, ...(p.otros_programas ?? [])];
+type Documento = ReturnType<typeof suyos>[number];
+
 function indexa(f: Foto) {
   const conPrograma = f.partidos.filter(tienePrograma);
   const partidos = new Map(conPrograma.map((p) => [p.id, p]));
+  const documentos = new Map(
+    conPrograma.flatMap((p) => suyos(p).map((doc) => [doc.id, { doc, partido: p.id }] as const)),
+  );
   const extractos = f.extractos.map(
     ([
       id,
-      partido,
-      orden,
+      programa,
+      _orden,
       numero,
       ruta,
       pagina,
@@ -166,8 +181,7 @@ function indexa(f: Foto) {
       otros,
     ]) => ({
       id,
-      partido: exige(partidos.get(partido), 'el partido', partido).id,
-      orden,
+      ...exige(documentos.get(programa), 'el programa', programa),
       numero,
       ruta: exige(f.rutas[ruta], 'la ruta', ruta),
       pagina,
@@ -234,22 +248,28 @@ const palabrasDe = (texto: string) =>
     .filter(Boolean);
 
 /**
- * Un partido por su id o nombre corto, o por el id, las siglas o el nombre de una de sus
- * candidaturas («PSC» es el PSOE); si no, por un trozo de un nombre.
+ * Un partido por su id; si no, por su nombre corto; si no, por el id, las siglas o el nombre de una
+ * de sus candidaturas («PSC» es el PSOE), y si no, por un trozo de un nombre. En ese orden: en 2019
+ * «Unidas Podemos» es un partido y también el nombre de otras dos candidaturas.
  */
 function resuelvePartido(d: Datos, escrito: string): Partido {
   const k = fold(escrito);
-  const nombres = (p: Partido) => [
-    p.id,
-    p.corto,
+  const otros = (p: Partido) => [
+    ...(tienePrograma(p) ? (p.otros_programas ?? []).map((x) => x.id) : []),
     ...p.candidaturas.flatMap((c) => [c.id, c.nombre, ...(c.siglas ? [c.siglas] : [])]),
   ];
-  const exactos = d.partidos.filter((p) => nombres(p).some((v) => fold(v) === k));
-  const candidatos = exactos.length
-    ? exactos
-    : d.partidos.filter((p) => nombres(p).some((v) => fold(v).includes(k)));
-  const [unico, ...otros] = candidatos;
-  if (unico && !otros.length) return unico;
+  const casan = (nombres: (p: Partido) => string[], casa: (v: string) => boolean) =>
+    d.partidos.filter((p) => nombres(p).some((v) => casa(fold(v))));
+  const igual = (v: string) => v === k;
+  const candidatos =
+    [
+      casan((p) => [p.id], igual),
+      casan((p) => [p.corto], igual),
+      casan(otros, igual),
+      casan((p) => [p.id, p.corto, ...otros(p)], (v) => v.includes(k)),
+    ].find((ps) => ps.length) ?? [];
+  const [unico, ...mas] = candidatos;
+  if (unico && !mas.length) return unico;
   throw new SourceError(
     `${candidatos.length ? 'Hay varios partidos que casan' : 'No hay ningún partido que case'} con «${escrito}». Usa uno de estos ids: ${(candidatos.length ? candidatos : d.partidos).map((p) => `${p.id} (${p.corto})`).join(', ')}. ${enCual(d)}`,
   );
@@ -352,31 +372,36 @@ function recorta(texto: string) {
 }
 
 // Un programa publicado solo como página web no tiene páginas que enlazar.
-const urlPdf = ({ programa: { url_pdf } }: ConPrograma, pagina: number | null) =>
+const urlPdf = ({ url_pdf }: Documento, pagina: number | null) =>
   pagina === null || !/\.pdf$/i.test(url_pdf) ? url_pdf : `${url_pdf}#page=${pagina}`;
 // En la web en el idioma del programa: la de castellano enseña la traducción.
-const urlWeb = (p: ConPrograma, id: string) =>
-  p.programa.url_web === null ? undefined : `${p.programa.url_web}#/e/${id}`;
+const urlWeb = ({ url_web }: Documento, id: string) =>
+  url_web === null ? undefined : `${url_web}#/e/${id}`;
 // Lo que hay que saber del programa antes de citarlo (copia antigua, PDF que ha cambiado…).
-const avisos = (p: ConPrograma) => (p.programa.avisos.length ? p.programa.avisos : undefined);
+const avisos = (docs: Documento[]) => {
+  const todos = docs.flatMap((doc) => doc.avisos);
+  return todos.length ? todos : undefined;
+};
+/** De qué documento sale, si no es del programa del partido sino de otro suyo. */
+const deOtro = ({ doc, partido }: Extracto) => (doc.id === partido ? undefined : doc.titulo);
 
 /** Un extracto para el asistente: el texto del partido y, aparte, lo que se ha puesto con IA. */
-function ficha(d: Datos, e: Extracto, corto: boolean) {
-  const p = exige(d.partido.get(e.partido), 'el partido', e.partido);
+function ficha(e: Extracto, corto: boolean) {
   const original = corto ? recorta(e.texto) : { texto: e.texto };
   const traducido =
     e.texto_es === null ? undefined : corto ? recorta(e.texto_es) : { texto: e.texto_es };
   return {
     id: e.id,
-    partido: p.id,
+    partido: e.partido,
+    documento: deOtro(e),
     seccion: e.ruta.length ? e.ruta.join(' › ') : undefined,
     medida: e.numero ?? undefined,
     pagina: e.pagina,
     texto: original.texto,
     texto_es: traducido?.texto,
     recortado: original.recortado || traducido?.recortado,
-    url_pdf: urlPdf(p, e.pagina),
-    url_web: urlWeb(p, e.id),
+    url_pdf: urlPdf(e.doc, e.pagina),
+    url_web: urlWeb(e.doc, e.id),
     clasificacion_ia: {
       titular: e.titular,
       subtema: e.subtema,
@@ -419,10 +444,10 @@ function ajusta<T>(maximo: number, monta: (n: number) => T): T {
   return monta(cabe);
 }
 
-function porPartidos(d: Datos, partidos: ConPrograma[], aciertos: Extracto[]) {
+function porPartidos(partidos: ConPrograma[], aciertos: Extracto[]) {
   const grupos = partidos.map((p) => ({
     p,
-    fichas: aciertos.filter((e) => e.partido === p.id).map((e) => ficha(d, e, true)),
+    fichas: aciertos.filter((e) => e.partido === p.id).map((e) => ficha(e, true)),
   }));
   const con = grupos.filter((g) => g.fichas.length);
   return {
@@ -432,7 +457,7 @@ function porPartidos(d: Datos, partidos: ConPrograma[], aciertos: Extracto[]) {
       con.map((g) => ({
         partido: g.p.id,
         nombre: g.p.corto,
-        avisos: avisos(g.p),
+        avisos: avisos(suyos(g.p)),
         total: g.fichas.length,
         extractos: g.fichas.slice(0, cupo),
       })),
@@ -478,6 +503,7 @@ export async function indiceElecciones(id: Eleccion) {
       candidaturas:
         p.candidaturas.length > 1 ? p.candidaturas.map((c) => c.siglas ?? c.nombre) : undefined,
       programa: tienePrograma(p) ? p.programa.titulo : undefined,
+      otros_programas: tienePrograma(p) ? p.otros_programas?.map((x) => x.titulo) : undefined,
       // Sus siglas del BOE pueden confundir («NC-BC, PODEMOS, IU, SUMAR» no es Podemos).
       nombre: tienePrograma(p) ? undefined : p.nombre,
       sin_programa: tienePrograma(p) ? undefined : p.sin_programa.estado,
@@ -501,6 +527,10 @@ export async function indiceElecciones(id: Eleccion) {
 export async function verPartidos(id: Eleccion, partidos: string[]) {
   const d = await datos(id);
   const ids = new Set(partidos.map((e) => resuelvePartido(d, e).id));
+  const conExtractos = <T extends { id: string }>({ id: programa, ...doc }: T) => ({
+    ...doc,
+    extractos: d.extractos.filter((e) => e.doc.id === programa).length,
+  });
   const conSocias = (p: Partido) => {
     const suyas = vaDeSocio(d, p);
     return suyas.length ? suyas : undefined;
@@ -513,12 +543,8 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
       .map((p) => ({
         ...p,
         candidaturas: p.candidaturas.map(({ listas: _, ...c }) => c),
-        programa: tienePrograma(p)
-          ? {
-              ...p.programa,
-              extractos: exige(d.porPartido.get(p.id), 'el partido', p.id).length,
-            }
-          : undefined,
+        programa: tienePrograma(p) ? conExtractos({ id: p.id, ...p.programa }) : undefined,
+        otros_programas: tienePrograma(p) ? p.otros_programas?.map(conExtractos) : undefined,
         familia: p.familia.length ? p.familia : undefined,
         de_socio_en: conSocias(p),
       })),
@@ -612,7 +638,7 @@ export async function queDice(
     (e) => e.subtema === st.id || (secundarios && e.otros.includes(st.id)),
   );
   const pedidos = resuelvePartidos(d, partidos);
-  const r = porPartidos(d, pedidos.con, aciertos);
+  const r = porPartidos(pedidos.con, aciertos);
   return conCupo(porPartido, (cupo, aviso) => ({
     eleccion: cual(d),
     subtema: { id: st.id, nombre: st.nombre, bloque: st.bloque, incluye: st.incluye },
@@ -648,9 +674,9 @@ export async function buscarProgramas(
   );
   if (!aciertos.length)
     throw new SourceError(
-      `Ningún extracto contiene todas estas palabras: «${q}». Prueba con menos palabras o sin filtros. Que no salga no quiere decir que un partido no lo proponga con otras palabras.`,
+      `Ningún extracto contiene todas estas palabras: «${q}». Prueba con menos palabras, con la sigla o un sinónimo («SMI» por «salario mínimo»), sin filtros o con que_dice. Que no salga no quiere decir que un partido no lo proponga con otras palabras.`,
     );
-  const r = porPartidos(d, pedidos.con, aciertos);
+  const r = porPartidos(pedidos.con, aciertos);
   return conCupo(porPartido, (cupo, aviso) => ({
     eleccion: cual(d),
     total: r.con.reduce((t, g) => t + g.fichas.length, 0),
@@ -684,9 +710,10 @@ export async function verChoque(
         texto: cita,
         texto_es: cita_es ?? undefined,
         extracto: x.id,
+        documento: deOtro(x),
         pagina: x.pagina,
-        url_pdf: urlPdf(p, x.pagina),
-        url_web: urlWeb(p, x.id),
+        url_pdf: urlPdf(x.doc, x.pagina),
+        url_web: urlWeb(x.doc, x.id),
       }));
   const posiciones = e.posiciones.map((pos) => ({
     ...pos,
@@ -694,7 +721,7 @@ export async function verChoque(
       .map((p) => ({
         partido: p.id,
         nombre: p.corto,
-        avisos: avisos(p),
+        avisos: avisos(suyos(p)),
         citas: deUno(pos.id, p),
       }))
       .filter((g) => g.citas.length),
@@ -733,8 +760,8 @@ export async function verExtracto(id: Eleccion, extracto: string) {
     .map((c) => ({ pregunta: c.eje.pregunta, posicion: c.posicion.nombre }));
   return {
     eleccion: cual(d),
-    ...ficha(d, e, false),
-    avisos: avisos(exige(d.partido.get(e.partido), 'el partido', e.partido)),
+    ...ficha(e, false),
+    avisos: avisos([e.doc]),
     posturas_ia: posturas.length ? posturas : undefined,
   };
 }
@@ -760,7 +787,8 @@ export async function leerPrograma(
   const pedido: Extracto[] = [];
   let cuenta = 0;
   for (const e of todos.slice(inicio - 1)) {
-    if (pedido.length && cuenta >= palabras) break;
+    // Un tramo es de un solo documento: el siguiente empieza en el otro.
+    if (pedido[0] && (cuenta >= palabras || e.doc !== pedido[0].doc)) break;
     pedido.push(e);
     cuenta += e.palabras;
   }
@@ -768,12 +796,13 @@ export async function leerPrograma(
     desde === undefined
       ? todos.reduce<
           { seccion: string | undefined; desde: number; pagina: number | null; palabras: number }[]
-        >((acc, e) => {
+        >((acc, e, i) => {
           // Lo que va antes del primer encabezado (título, presentación) no tiene sección.
-          const seccion = e.ruta.length ? e.ruta.slice(0, 2).join(' › ') : undefined;
+          const partes = [deOtro(e), ...e.ruta.slice(0, 2)].filter((x) => x !== undefined);
+          const seccion = partes.length ? partes.join(' › ') : undefined;
           const previo = acc.at(-1);
           if (previo && previo.seccion === seccion) previo.palabras += e.palabras;
-          else acc.push({ seccion, desde: e.orden, pagina: e.pagina, palabras: e.palabras });
+          else acc.push({ seccion, desde: i + 1, pagina: e.pagina, palabras: e.palabras });
           return acc;
         }, [])
       : undefined;
@@ -794,22 +823,23 @@ export async function leerPrograma(
       pagina = e.pagina ?? pagina;
       md.push(e.texto, '');
     }
-    const ultimo = tramo.at(-1);
-    if (!ultimo) throw new Error('Tramo vacío');
+    const doc = tramo[0]?.doc;
+    if (!doc) throw new Error('Tramo vacío');
+    const hasta = inicio + tramo.length - 1;
     return {
       eleccion: cual(d),
       partido: p.id,
-      titulo: p.programa.titulo,
-      fuente: p.programa.origen,
-      url_pdf: p.programa.url_pdf,
-      url_origen: p.programa.url_origen,
-      avisos: avisos(p),
+      titulo: doc.titulo,
+      fuente: doc.origen,
+      url_pdf: doc.url_pdf,
+      url_origen: doc.url_origen,
+      avisos: avisos([doc]),
       total_extractos: todos.length,
       secciones,
       desde: inicio,
-      hasta: ultimo.orden,
+      hasta,
       ids: tramo.map((e) => e.id),
-      siguiente: ultimo.orden < todos.length ? ultimo.orden + 1 : null,
+      siguiente: hasta < todos.length ? hasta + 1 : null,
       texto: md.join('\n'),
     };
   });
@@ -821,13 +851,15 @@ const INSTRUCTIONS = `Programas electorales en España: lo que propone cada part
 - Dónde se presenta cada candidatura, de dónde sale su programa, sus avisos y los socios de una coalición: ver_partidos. Para «qué dice X en tal sitio», mira qué candidatura de X, de su familia o de una coalición con X entre sus socios (el BOE los da con otro nombre o en otra lengua: «FRONT AMPLI») se presenta allí y usa su programa, o di que no tiene. Si no la encuentras, di que no la ves en estos datos, no que X no se presenta.
 - Escaños y votos: lee orden. No cuentan las coaliciones que van aparte y en que el partido es socio: están en de_socio_en de ver_partidos; míralas antes de decir cuántos sacó o si se presentó, y pídelas con ver_partidos para saber qué programa llevan. null es que ninguna candidatura con ese programa va a esa cámara, no que falte el dato. declarado: la candidatura no publica programa con su nombre y lleva ese porque lo dice la fuente que va ahí (ella, otro partido o la prensa); dilo así. estatal: lleva el programa estatal de su partido porque no consta uno propio, pero ninguna fuente de la época dice que lo usara; dilo así, con su nota, y no lo des por declarado.
 - Votos y escaños por provincia o isla: ver_resultados.
-- Las que no tienen programa llevan un estado: «no-encontrado» es que se ha buscado y no aparece; «no-buscado», que todavía no se ha buscado y no se sabe si lo publicó. No digas de una «no-buscado» que no tiene programa.
-- Antes de citar, mira avisos: dicen si el texto es de una copia antigua o el PDF ha cambiado.
+- Las que no tienen programa llevan un estado: «no-encontrado» es que se ha buscado y no aparece; «no-buscado», que todavía no se ha buscado y no se sabe si lo publicó. Los demás dicen que lo hay o lo hubo, pero su texto no está aquí: «solo-web», «papel», «anunciado», «existe-sin-copia», «sin-copia-oficial» y «pdf-sin-procesar»; la nota lo cuenta. Solo de una «no-encontrado» puedes decir que no consta programa.
+- Antes de citar, mira avisos: dicen si el texto es de una copia antigua, si es solo un resumen o si el PDF ha cambiado.
+- Un partido puede traer además otros_programas (Vox, en ${ELECCIONES[2].id}, su programa económico): sus extractos salen con los del partido y llevan documento. Al citarlos, di de cuál son.
 - Para un tema: que_dice con un subtema. Para algo concreto: buscar_programas. Para comparar posturas: ver_choque. Para citar entero: ver_extracto. Para leer un programa de principio a fin: leer_programa, tramo a tramo con siguiente.
 - No atribuyas a una coalición sin programa el de uno de sus socios: di que no tiene y, si sirve, enseña el del socio como del socio. Con programas_socios, la coalición trae los programas de sus socios: di «EH Bildu propone…» o «ERC propone…», nunca «la coalición propone…», y si chocan, enseña las dos posturas.
 - Cita solo texto (o la cita de ver_choque), que es literal del partido; di el partido y la página y enlaza url_pdf (o url_web, si está). La cita de una postura puede diferir del texto en marcas de formato (*, _, comillas, espacios).
 - titular y subtema (clasificacion_ia) y las posturas están hechos con IA: orientan y pueden fallar. No los presentes como palabras del partido.
 - texto_es es una traducción automática revisada de los programas en catalán, valenciano o gallego: úsala para entender, pero cita el original.
+- buscar_programas busca palabras, no ideas: si no sale o sale poco, prueba con la sigla («SMI» y «salario mínimo») y con que_dice.
 - Que un partido no salga en un subtema, en una búsqueda o en una pregunta no significa que esté en contra: su programa no lo dice así o no está clasificado ahí. Dilo.
 - Todos los partidos reciben el mismo cupo en cada respuesta; van por escaños, que no es una valoración. No recomiendes partidos.
 - Para contrastar un programa con lo que hizo después el partido, si tienes el servidor del Congreso, sus votaciones de la legislatura de esas elecciones (indice_elecciones la da). Van por grupo parlamentario, no por partido.

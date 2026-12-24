@@ -2,7 +2,7 @@
 
 **Pregunta a tu asistente de IA qué propone cada partido, con la cita literal y la página de su programa.**
 
-Servidor MCP de solo lectura con los datos de [programas-electorales](https://github.com/Jamarlli/programas-electorales). Tiene las elecciones generales de 2026 (32 programas) y las de 2023 (15): el texto de cada programa, sus temas, las preguntas en que los partidos chocan, y los votos y escaños de cada lista.
+Servidor MCP de solo lectura con los datos de [programas-electorales](https://github.com/Jamarlli/programas-electorales). Tiene las elecciones generales de 2026 (32 programas), las de 2023 (15) y las de noviembre de 2019 (21): el texto de cada programa, sus temas, las preguntas en que los partidos chocan, y los votos y escaños de cada lista.
 
 > **No oficial.** Sin relación con ningún partido, la Junta Electoral Central ni el Ministerio del Interior.
 

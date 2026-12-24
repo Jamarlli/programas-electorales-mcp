@@ -10,7 +10,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const COMMIT = 'eb89644868810e371b2840a0f53ac7fbb21ae817';
+const COMMIT = '3d0efd7a31e0105a0142f1f4e5fbfcd0ce8d65ee';
 const [eleccion, carpeta] = process.argv.slice(2);
 if (!eleccion) throw new Error('Uso: node programas.ts <elección> [carpeta de la elección]');
 
@@ -139,15 +139,42 @@ function deSocios(c: Candidatura) {
   };
 }
 
+// Un programa con texto, como lo sirve el servidor.
+function documento(p: Programa) {
+  // Lo que el servidor exige como texto: si falta, que falle aquí y no al cargar la foto. La URL de la
+  // web, solo si esa elección tiene una web con los programas.
+  if ([p.idioma, p.url_pdf, p.url_origen, p.origen].some((x) => typeof x !== 'string'))
+    throw new Error(`${p.id}: al programa le falta idioma, una URL u origen`);
+  if (p.url_web && !datosEleccion.web)
+    throw new Error(`${p.id}: url_web no casa con la web de la elección`);
+  return {
+    titulo: p.titulo,
+    idioma: p.idioma,
+    origen: p.origen,
+    publicacion: PUBLICACION[p.publicacion],
+    paginas: p.paginas,
+    fecha_descarga: p.fecha_descarga,
+    url_pdf: p.url_pdf,
+    url_origen: p.url_origen,
+    url_web: p.url_web,
+    avisos: p.avisos,
+  };
+}
+
+// Los anexos con texto (Vox en 2019, su programa económico): son del partido, con su propio PDF.
+function anexosConTexto(cs: Candidatura[]) {
+  const ids = new Set(
+    cs.flatMap((c) => c.programas.filter((v) => v.papel === 'anexo').map((v) => v.programa)),
+  );
+  const otros = [...ids].map((id) => programas.get(id)).filter((p) => p !== undefined);
+  return otros.filter((p) => p.extractos).map((p) => ({ id: p.id, ...documento(p) }));
+}
+
 const partidos = [...grupos].map(([id, cs]) => {
   const p = programas.get(id);
   if (p && !p.extractos) throw new Error(`${id}: el programa base no tiene texto`);
-  // Lo que el servidor exige como texto: si falta, que falle aquí y no al cargar la foto. La URL de la
-  // web, solo si esa elección tiene una web con los programas.
-  if (p && [p.idioma, p.url_pdf, p.url_origen, p.origen].some((x) => typeof x !== 'string'))
-    throw new Error(`${id}: al programa le falta idioma, una URL u origen`);
-  if (p?.url_web && !datosEleccion.web)
-    throw new Error(`${id}: url_web no casa con la web de la elección`);
+  const otros = anexosConTexto(cs);
+  if (otros.length && !p) throw new Error(`${id}: anexos con texto sin programa base`);
   const propia = cs.find((c) => c.id === id);
   if (!propia) throw new Error(`${id}: ninguna candidatura del BOE es la del programa`);
   if (!p && !propia.sin_programa) throw new Error(`${id}: sin programa y sin decir por qué`);
@@ -180,18 +207,8 @@ const partidos = [...grupos].map(([id, cs]) => {
           return `${a.titulo} (${PUBLICACION[a.publicacion]})`;
         }),
     })),
-    programa: p && {
-      titulo: p.titulo,
-      idioma: p.idioma,
-      origen: p.origen,
-      publicacion: PUBLICACION[p.publicacion],
-      paginas: p.paginas,
-      fecha_descarga: p.fecha_descarga,
-      url_pdf: p.url_pdf,
-      url_origen: p.url_origen,
-      url_web: p.url_web,
-      avisos: p.avisos,
-    },
+    programa: p && documento(p),
+    otros_programas: otros.length ? otros : undefined,
     sin_programa: p ? undefined : propia.sin_programa,
     // También los de una coalición con programa propio: sus escaños no están en los de sus socios.
     socios: p && !propia.socios_boe.length ? undefined : propia.socios_boe,
@@ -204,8 +221,10 @@ const partidos = [...grupos].map(([id, cs]) => {
     ]),
   };
 });
+const anexos = new Set(partidos.flatMap((p) => p.otros_programas?.map((x) => x.id) ?? []));
 for (const p of programas.values())
-  if (p.extractos && !grupos.has(p.id)) throw new Error(`${p.id}: ninguna candidatura lo lleva`);
+  if (p.extractos && !grupos.has(p.id) && !anexos.has(p.id))
+    throw new Error(`${p.id}: ninguna candidatura lo lleva`);
 
 // Por escaños de esa elección: diputados, senadores y votos al Congreso.
 partidos.sort(
