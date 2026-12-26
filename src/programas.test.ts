@@ -189,7 +189,10 @@ describe('Programas electorales', () => {
 
   it('searches a term with a hyphen or a plus sign as it is written', async () => {
     // Suelto, «35» casa con «37,35» y «d» con casi todo.
-    await expect(buscarProgramas(E, 'F-35', undefined, undefined, 1)).rejects.toThrow(/Ningún/);
+    // Si no sale en ninguno, dice en cuántos no se ha podido buscar.
+    const nada = await buscarProgramas(E, 'F-35', undefined, undefined, 1);
+    expect([nada.total, nada.partidos]).toEqual([0, []]);
+    expect(nada.no_salen).toMatch(/^No salen \d+ de los \d+/);
     const r = await buscarProgramas(E, 'I+D', undefined, undefined, 50);
     for (const e of r.partidos.flatMap((p) => p.extractos).filter((x) => !x.recortado))
       expect(`${e.texto} ${e.texto_es ?? ''} ${e.clasificacion_ia.titular}`).toMatch(/I\s*\W\s*D/i);
@@ -349,7 +352,12 @@ describe('Generales de noviembre de 2019', () => {
     expect(medida.url_pdf.startsWith(vox!.programa!.url_pdf)).toBe(true);
     // En una pregunta sale una sola vez, con las citas de los dos.
     const c = await verChoque(E19, 'eje-modelo-pensiones', ['vox-economia'], 5);
-    expect(c.posiciones.flatMap((p) => p.partidos).every((p) => p.partido === 'vox')).toBe(true);
+    const marcados = c.posiciones.flatMap((p) => p.partidos);
+    expect(marcados.every((p) => p.partido === 'vox')).toBe(true);
+    // Los avisos dicen de qué documento es cada uno.
+    const titulos = [vox!.programa!.titulo, economico.titulo];
+    for (const aviso of marcados.flatMap((p) => p.avisos ?? []))
+      expect(titulos.some((x) => aviso.startsWith(`${x}: `))).toBe(true);
   });
 
   it('never mixes two documents in one stretch of a programme', async () => {

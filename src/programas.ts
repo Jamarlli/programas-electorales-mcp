@@ -172,7 +172,6 @@ type Documento = ReturnType<typeof suyos>[number];
 
 function indexa(f: Foto) {
   const conPrograma = f.partidos.filter(tienePrograma);
-  const partidos = new Map(conPrograma.map((p) => [p.id, p]));
   const documentos = new Map(
     conPrograma.flatMap((p) => suyos(p).map((doc) => [doc.id, { doc, partido: p.id }] as const)),
   );
@@ -260,12 +259,17 @@ const palabrasDe = (texto: string) =>
 /** El texto en palabras separadas por un espacio, para buscar en él desde el comienzo de una. */
 const enPalabras = (texto: string) => ` ${palabrasDe(texto).join(' ')} `;
 
+/** Una lista vacía no sale en la respuesta. */
+const siHay = <T>(lista: T[] | undefined) => (lista?.length ? lista : undefined);
+
 /**
  * Un partido por su id; si no, por su nombre corto; si no, por el id, las siglas o el nombre de una
  * de sus candidaturas («PSC» es el PSOE), y si no, por un trozo de un nombre. En ese orden: en 2019
  * «Unidas Podemos» es un partido y también el nombre de otras dos candidaturas.
  */
 function resuelvePartido(d: Datos, escrito: string): Partido {
+  const porId = d.partidos.find((p) => p.id === escrito);
+  if (porId) return porId;
   const k = fold(escrito);
   const otros = (p: Partido) => [
     ...(tienePrograma(p) ? (p.otros_programas ?? []).map((x) => x.id) : []),
@@ -279,8 +283,6 @@ function resuelvePartido(d: Datos, escrito: string): Partido {
     (p) => [p.id, p.corto, ...otros(p)],
     (v) => enPalabras(v).includes(enPalabras(k)),
   );
-  const porId = d.partidos.find((p) => p.id === escrito);
-  if (porId) return porId;
   const casados =
     [casan((p) => [p.id, p.corto], igual), casan(otros, igual), contiene].find((ps) => ps.length) ??
     [];
@@ -347,8 +349,8 @@ const sinPrograma = (sin: SinPrograma[]) =>
           nombre: p.corto,
           estado: p.sin_programa.estado,
           nota: p.sin_programa.nota,
-          socios: p.socios.length ? p.socios : undefined,
-          programas_socios: deSocios(p).length ? deSocios(p) : undefined,
+          socios: siHay(p.socios),
+          programas_socios: siHay(deSocios(p)),
         })),
         nota: 'No hay aquí programa suyo con texto; estado dice por qué («no-buscado» es que no se ha buscado, no que no lo tenga). Que una coalición no lo tenga no quiere decir que use el de un socio: el de cada socio es suyo, no de la coalición. Si lleva programas_socios, lo que sale aquí de esos partidos es de cada uno: no lo atribuyas a la coalición.',
       }
@@ -374,7 +376,7 @@ function resuelve<T extends { id: string }>(
   if (unico && !otros.length) return unico;
   throw new SourceError(
     candidatos.length
-      ? `Casan con «${escrito}» ${candidatos.length} ${que}: ${candidatos.map((x) => `${x.id} (${nombre(x)})`).join(', ')}.`
+      ? `Casan con «${escrito}» ${candidatos.length} ${que}: ${candidatos.map((x) => `${x.id} (${nombre(x)})`).join(', ')}. Puede haber más con otro nombre: están en indice_elecciones.`
       : `No hay ${que} que casen con «${escrito}». Los ids están en indice_elecciones. ${enCual(d)}`,
   );
 }
@@ -406,11 +408,12 @@ const urlPdf = ({ url_pdf }: Documento, pagina: number | null) =>
 // En la web en el idioma del programa: la de castellano enseña la traducción.
 const urlWeb = ({ url_web }: Documento, id: string) =>
   url_web === null ? undefined : `${url_web}#/e/${id}`;
-// Lo que hay que saber del programa antes de citarlo (copia antigua, PDF que ha cambiado…).
-const avisos = (docs: Documento[]) => {
-  const todos = docs.flatMap((doc) => doc.avisos);
-  return todos.length ? todos : undefined;
-};
+// Lo que hay que saber del programa antes de citarlo (copia antigua, PDF que ha cambiado…). Si hay
+// varios documentos, con el título del suyo.
+const avisos = (docs: Documento[]) =>
+  siHay(
+    docs.flatMap((doc) => doc.avisos.map((a) => (docs.length > 1 ? `${doc.titulo}: ${a}` : a))),
+  );
 /** De qué documento sale, si no es del programa del partido sino de otro suyo. */
 const deOtro = ({ doc, partido }: Extracto) => (doc.id === partido ? undefined : doc.titulo);
 
@@ -434,7 +437,7 @@ function ficha(e: Extracto, corto: boolean) {
     clasificacion_ia: {
       titular: e.titular,
       subtema: e.subtema,
-      otros_subtemas: e.otros.length ? e.otros : undefined,
+      otros_subtemas: siHay(e.otros),
     },
   };
 }
@@ -507,7 +510,7 @@ function resultados({ eleccion: e }: Datos) {
 }
 
 const orden = (d: Datos) =>
-  `Por escaños de esta elección: diputados, después senadores y después votos al Congreso. Las cifras de cada partido suman las de las candidaturas que llevan su programa (ver_partidos da las de cada una, con ${resultados(d).cuales}). No son el total que da ${resultados(d).quien} para su agrupación, que puede juntar candidaturas con programas distintos (familia), y no cuentan las coaliciones que van aparte y en que es socio (socios): lo que saca una coalición no se suma a ninguno de sus socios. null es que ninguna candidatura con este programa se presenta a esa cámara, no que el partido no vaya en coalición. En el Senado no hay votos por candidatura. No es una valoración.`;
+  `Por escaños de esta elección: diputados, después senadores y después votos al Congreso. Las cifras de cada partido suman las de las candidaturas que llevan su programa (ver_partidos da las de cada una, con ${resultados(d).cuales}). No son el total que da ${resultados(d).quien} para su agrupación, que puede juntar candidaturas con programas distintos (familia), y no cuentan las coaliciones que van aparte y en que es socio (socios): lo que saca una de esas no se suma a ninguno de sus socios. null es que ninguna candidatura con este programa se presenta a esa cámara, no que el partido no vaya en coalición. En el Senado no hay votos por candidatura. No es una valoración.`;
 const pct = (x: number) => x.toLocaleString('es-ES');
 
 /** La elección de cada respuesta: con su id se piden los siguientes pasos. */
@@ -532,8 +535,8 @@ export async function indiceElecciones(id: Eleccion) {
       nombre: tienePrograma(p) ? undefined : p.nombre,
       sin_programa: tienePrograma(p) ? undefined : p.sin_programa.estado,
       // Una coalición con un partido dentro no siempre está en su familia: el BOE dice quién va.
-      socios: p.socios?.length ? p.socios : undefined,
-      familia: p.familia.length ? p.familia : undefined,
+      socios: siHay(p.socios),
+      familia: siHay(p.familia),
     })),
     temas: d.bloques.map((b) => ({
       id: b.id,
@@ -554,10 +557,6 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
     ...doc,
     extractos: d.extractos.filter((e) => e.doc.id === programa).length,
   });
-  const conSocias = (p: Partido) => {
-    const suyas = vaDeSocio(d, p);
-    return suyas.length ? suyas : undefined;
-  };
   return {
     eleccion: cual(d),
     orden: orden(d),
@@ -568,8 +567,8 @@ export async function verPartidos(id: Eleccion, partidos: string[]) {
         candidaturas: p.candidaturas.map(({ listas: _, ...c }) => c),
         programa: tienePrograma(p) ? conExtractos({ id: p.id, ...p.programa }) : undefined,
         otros_programas: tienePrograma(p) ? p.otros_programas?.map(conExtractos) : undefined,
-        familia: p.familia.length ? p.familia : undefined,
-        de_socio_en: conSocias(p),
+        familia: siHay(p.familia),
+        de_socio_en: siHay(vaDeSocio(d, p)),
       })),
   };
 }
@@ -709,10 +708,6 @@ export async function buscarProgramas(
       (!st || e.subtema === st.id || e.otros.includes(st.id)) &&
       terminos.every((t) => e.palabrasBuscables.includes(t)),
   );
-  if (!aciertos.length)
-    throw new SourceError(
-      `Ningún extracto contiene todas estas palabras: «${q}». Prueba con menos palabras, con la sigla o un sinónimo («SMI» por «salario mínimo»), sin filtros o con que_dice. Que no salga no quiere decir que un partido no lo proponga con otras palabras.`,
-    );
   const r = porPartidos(pedidos.con, aciertos);
   return conCupo(porPartido, (cupo, aviso) => ({
     eleccion: cual(d),
@@ -723,7 +718,7 @@ export async function buscarProgramas(
     partidos_sin_resultados: r.sin.length
       ? {
           partidos: r.sin,
-          nota: 'Ningún extracto suyo contiene estas palabras. Puede proponerlo con otras: prueba que_dice con el subtema.',
+          nota: 'Ningún extracto suyo contiene todas estas palabras. Puede proponerlo con otras: prueba con menos, en singular, con la sigla o un sinónimo («SMI» por «salario mínimo»), sin filtros o con que_dice.',
         }
       : undefined,
     sin_programa: sinPrograma(pedidos.sin),
@@ -801,7 +796,7 @@ export async function verExtracto(id: Eleccion, extracto: string) {
     eleccion: cual(d),
     ...ficha(e, false),
     avisos: avisos([e.doc]),
-    posturas_ia: posturas.length ? posturas : undefined,
+    posturas_ia: siHay(posturas),
   };
 }
 
@@ -862,8 +857,7 @@ export async function leerPrograma(
       pagina = e.pagina ?? pagina;
       md.push(e.texto, '');
     }
-    const doc = tramo[0]?.doc;
-    if (!doc) throw new Error('Tramo vacío');
+    const { doc } = tramo[0]!;
     const hasta = inicio + tramo.length - 1;
     return {
       eleccion: cual(d),
@@ -898,7 +892,7 @@ const INSTRUCTIONS = `Programas electorales en España: lo que propone cada part
 - Cita solo texto (o la cita de ver_choque), que es literal del partido; di el partido y la página y enlaza url_pdf (o url_web, si está). La cita de una postura puede diferir del texto en marcas de formato (*, _, comillas, espacios).
 - titular y subtema (clasificacion_ia) y las posturas están hechos con IA: orientan y pueden fallar. No los presentes como palabras del partido.
 - texto_es es una traducción automática revisada de los programas en catalán, valenciano o gallego: úsala para entender, pero cita el original.
-- buscar_programas busca palabras, no ideas: si no sale o sale poco, prueba con la sigla («SMI» y «salario mínimo») y con que_dice.
+- buscar_programas busca palabras, no ideas. Búscalas en singular («pensión» encuentra también «pensiones») y, aunque salga algo, prueba además con la sigla («SMI» y «salario mínimo») y con que_dice antes de decir qué propone un partido o que no lo propone. Si dices que ningún programa lo menciona, di también cuántos partidos no tienen aquí programa (no_salen).
 - Que un partido no salga en un subtema, en una búsqueda o en una pregunta no significa que esté en contra: su programa no lo dice así o no está clasificado ahí. Dilo.
 - Todos los partidos reciben el mismo cupo en cada respuesta; van por escaños, que no es una valoración. No recomiendes partidos.
 - Para contrastar un programa con lo que hizo después el partido, si tienes el servidor del Congreso, sus votaciones de la legislatura de esas elecciones (indice_elecciones la da). Van por grupo parlamentario, no por partido.
@@ -1017,7 +1011,7 @@ export const crearServidor = fabrica(
       {
         title: 'Buscar en los programas',
         description:
-          'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano y en el titular, que está hecho con IA. No conoce siglas ni sinónimos: prueba también «SMI», o que_dice con el subtema.',
+          'Extractos que contienen todas las palabras, sin importar tildes, como «salario mínimo». Busca también en la traducción al castellano y en el titular, que está hecho con IA. En singular encuentra también el plural. No conoce siglas ni sinónimos: prueba también «SMI», o que_dice con el subtema.',
         inputSchema: z.object({
           q: z.string().max(200).describe('Las palabras, como «salario mínimo».'),
           partidos,
