@@ -235,6 +235,34 @@ partidos.sort(
     a.corto.localeCompare(b.corto, 'es'),
 );
 
+// Qué partidos de la foto son los socios que nombra el BOE: los que se llaman igual, más estos, que el
+// BOE escribe de otra forma. null: se llama igual, pero es otro.
+const ALIAS: Record<string, string | null> = {
+  'generales-2026-11 FRONT AMPLI': 'fa',
+  // Compromís amb Formentera, no el valenciano.
+  'generales-2026-11 COMPROMÍS': null,
+  'generales-2023-07 EV': 'espana-vaciada',
+  // El programa de Unidas Podemos es el de Podemos.
+  'generales-2019-11 PODEMOS': 'up',
+};
+const plano = (t: string) => t.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+function sociosEnLaFoto(p: (typeof partidos)[number]) {
+  const ids = (p.socios ?? []).flatMap((socio) => {
+    const alias = ALIAS[`${eleccion} ${socio}`];
+    if (alias !== undefined) return alias ?? [];
+    return partidos
+      .filter((q) =>
+        [q.id, q.corto, q.nombre, ...q.candidaturas.map((c) => c.siglas ?? c.nombre)].some(
+          (x) => plano(x) === plano(socio),
+        ),
+      )
+      .map((q) => q.id);
+  });
+  for (const id of ids)
+    if (!partidos.some((q) => q.id === id)) throw new Error(`${p.id}: el socio ${id} no existe`);
+  return ids.filter((id) => id !== p.id);
+}
+
 const familia = (p: (typeof partidos)[number]) =>
   partidos
     .filter((q) => q !== p && q.agrupaciones.some((a) => p.agrupaciones.includes(a)))
@@ -280,7 +308,7 @@ writeFileSync(
     eleccion: datosEleccion,
     partidos: partidos.map((p) => {
       const { agrupaciones: _, ...resto } = p;
-      return { ...resto, familia: familia(p) };
+      return { ...resto, familia: familia(p), partidos_socios: sociosEnLaFoto(p) };
     }),
     bloques,
     ejes,

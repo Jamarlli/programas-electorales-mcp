@@ -135,6 +135,8 @@ describe('Programas electorales', () => {
       await verChoque(E, 'eje-irpf', undefined, 50),
       await verChoque(E, 'eje-violencia-genero', undefined, 50),
       await indiceElecciones(E),
+      await indiceElecciones(E23),
+      await indiceElecciones(E19),
       await leerPrograma(E, 'fa', undefined, 8000),
       await verPartidos(
         E,
@@ -185,6 +187,21 @@ describe('Programas electorales', () => {
     }
   });
 
+  it('searches a term with a hyphen or a plus sign as it is written', async () => {
+    // Suelto, «35» casa con «37,35» y «d» con casi todo.
+    await expect(buscarProgramas(E, 'F-35', undefined, undefined, 1)).rejects.toThrow(/Ningún/);
+    const r = await buscarProgramas(E, 'I+D', undefined, undefined, 50);
+    for (const e of r.partidos.flatMap((p) => p.extractos).filter((x) => !x.recortado))
+      expect(`${e.texto} ${e.texto_es ?? ''} ${e.clasificacion_ia.titular}`).toMatch(/I\s*\W\s*D/i);
+  });
+
+  it('does not take an acronym for part of another name', async () => {
+    await expect(verPartidos(E23, ['IU'])).rejects.toThrow(/No hay ningún partido/);
+    await expect(verPartidos(E, ['CiU'])).rejects.toThrow(/No hay ningún partido/);
+    await expect(queDice(E19, 'IBI', undefined, false, 1)).rejects.toThrow(/No hay subtemas/);
+    await expect(verPartidos(E19, ['Esquerra Republicana'])).rejects.toThrow(/erc \(ERC\).*esquerra/);
+  });
+
   it('resolves parties by id before looking inside long names', async () => {
     const nombres = async (escrito: string) =>
       (await queDice(E, 'vivienda-alquiler', [escrito], false, 1)).partidos.map((p) => p.partido);
@@ -228,9 +245,10 @@ describe('Programas electorales', () => {
     expect(r.sin_programa?.partidos.map((p) => p.partido)).toEqual(['sdp-psoe-iu-ms']);
     expect(r.sin_programa?.partidos[0]?.socios).toEqual(['PSOE', 'IU', 'MS']);
     await expect(leerPrograma(E, 'sdp-psoe-iu-ms', undefined, 3000)).rejects.toThrow(/no tiene programa/);
-    expect(
-      (await queDice(E, 'vivienda-alquiler', undefined, false, 1)).sin_programa,
-    ).toBeUndefined();
+    // Sin pedir ninguno no se listan, pero se dice cuántos faltan.
+    const todos = await queDice(E19, 'viv-alquiler', undefined, false, 1);
+    expect(todos.sin_programa).toBeUndefined();
+    expect(todos.no_salen).toMatch(/No salen 64 de los 84/);
   });
 
   it('links a page only when the extract has one', async () => {
@@ -238,6 +256,7 @@ describe('Programas electorales', () => {
     expect((await verExtracto(E, 'pp-0001')).url_pdf).toMatch(/#page=3$/);
     // En la web en su idioma: la de castellano enseña la traducción.
     expect((await verExtracto(E, 'erc-0083')).url_web).toMatch(/\/ca\/#\/e\/erc-0083$/);
+    expect((await verExtracto(E, 'pnv-0010')).url_pdf).toMatch(/#page=\d+$/);
     await expect(verExtracto(E, 'pp-99999')).rejects.toThrow(/No hay extracto/);
   });
 });
@@ -421,6 +440,23 @@ describe('coaliciones con los programas de sus socios', () => {
       expect(p.de_socio_en?.map((c) => [c.partido, c.senadores])).toContainEqual([COALICION, 4]);
   });
 
+  it('no da por vacío lo que un partido sacó en coalición', async () => {
+    await expect(verResultados(E, undefined, ['erc'], 'senado')).rejects.toThrow(
+      /eh-bildu-erc, erc-eh-bildu/,
+    );
+    const r = await verResultados(E, undefined, ['psoe'], 'senado');
+    expect(r.aparte).toMatch(/sdp-psoe-iu-ms/);
+  });
+
+  it('reconoce al socio que el BOE escribe de otra forma, y no al que solo se llama igual', async () => {
+    const { partidos } = await verPartidos(E, ['fa', 'compromis']);
+    const de = (id: string) =>
+      partidos.find((p) => p.id === id)?.de_socio_en?.map((c) => c.partido) ?? [];
+    expect(de('fa')).toEqual(expect.arrayContaining(['comuns', 'arames', 'c-dem']));
+    // Sa Unió es de Compromís amb Formentera.
+    expect(de('compromis')).toEqual(['sdp-psoe-compromis-eupv']);
+  });
+
   it('para leerla entera, manda a los programas de los socios', async () => {
     await expect(leerPrograma(E23, COALICION, undefined, 500)).rejects.toThrow(/bildu.*erc/);
   });
@@ -454,6 +490,12 @@ describe.each([
     const r = await verResultados(e, 'la gomera', undefined, undefined);
     expect(r.congreso).toBeUndefined();
     expect(r.senado?.[0]?.listas[0]).toMatchObject({ partido: 'asg', votos: null, escanos: 1 });
+  });
+
+  it('busca la provincia y la isla en su cámara', async () => {
+    const r = await verResultados(e, 'Tenerife', undefined, undefined);
+    expect(r.congreso?.map((c) => c.circunscripcion)).toEqual(['Santa Cruz de Tenerife']);
+    expect(r.senado?.map((c) => c.circunscripcion)).toEqual(['Tenerife']);
   });
 
   it('dice qué circunscripciones hay si no casa ninguna', async () => {
